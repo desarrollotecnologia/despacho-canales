@@ -1911,8 +1911,8 @@ def get_tipos_canal():
 #   Total participación   = Total canales / Total capacidad
 #   Disponibilidad        = Total capacidad − Total canales
 #   % libre               = Disponibilidad / Total capacidad
-# Pre-refrigeración y Cava 7 se muestran en la tabla, pero no entran al total de capacidad
-# ni al inventario usado en totales / disponibilidad.
+# Pre-refrigeración y Cava 7 se muestran y su inventario SÍ suma en «Canales en inventario»,
+# pero no entran al total de capacidad ni a participación/disponibilidad.
 CAVA_CAPACIDADES = [
     ("Cava de Pre-refrigeración", 200),
     ("Cava 1", 160),
@@ -2079,7 +2079,8 @@ def _armar_payload_inventario_cavas(
 ) -> dict:
     filas = []
     tot_cap = 0
-    tot_medias = 0
+    tot_medias = 0       # suma TODAS las cavas (columna Canales en inventario)
+    tot_medias_cap = 0   # solo cavas de capacidad (participación / disponibilidad)
     for nom_cfg, capacidad in CAVA_CAPACIDADES:
         clave = _clave_cava_inventario(nom_cfg)
         st = stock_por_clave.get(clave or "") or {}
@@ -2088,9 +2089,10 @@ def _armar_payload_inventario_cavas(
         cap = int(capacidad)
         pct = _pct_inventario_cava(canales, cap)
         cuenta_en_total = clave not in CAVAS_EXCLUIDAS_TOTAL_CAP
+        tot_medias += medias
         if cuenta_en_total:
             tot_cap += cap
-            tot_medias += medias
+            tot_medias_cap += medias
         filas.append({
             "cava": st.get("cava") or nom_cfg,
             "capacidad": cap,
@@ -2103,8 +2105,9 @@ def _armar_payload_inventario_cavas(
         })
 
     tot_canales = tot_medias / 2.0
-    tot_pct = _pct_inventario_cava(tot_canales, tot_cap)
-    disponibilidad = tot_cap - tot_canales
+    canales_para_cap = tot_medias_cap / 2.0
+    tot_pct = _pct_inventario_cava(canales_para_cap, tot_cap)
+    disponibilidad = tot_cap - canales_para_cap
     libre_pct = _pct_inventario_cava(disponibilidad, tot_cap)
     momento_iso = momento.isoformat(timespec="seconds")
     return {
@@ -2143,7 +2146,7 @@ def get_inventario_cavas(
     """
     dt_momento, es_ahora = _parse_momento_inventario(momento, hace_horas)
     momento_iso = dt_momento.isoformat(timespec="seconds")
-    ck = ("inventario_cavas", "v5_hist", momento_iso if not es_ahora else "ahora")
+    ck = ("inventario_cavas", "v6_sum_canales_todas", momento_iso if not es_ahora else "ahora")
     if not es_refresh(refresh) and not es_refresh(guardar):
         hit = cache_get(ck)
         if hit is not None:
