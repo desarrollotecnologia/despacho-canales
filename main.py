@@ -1904,15 +1904,15 @@ def get_tipos_canal():
 # INVENTARIO × CAVAS — ocupación (solo lectura)
 # Capacidad fija (SIRT no la trae). Stock = movimiento abierto.
 # ═══════════════════════════════════════════════════════
-# Capacidades operativas Inventario × Cavas.
+# Capacidades operativas Inventario × Cavas (planilla Participación por cava).
 # Fórmulas (sin usar Cuartos de Canal):
 #   Canales en inventario = Medias / 2
-#   Participación         = Canales / Capacidad
+#   Participación fila    = Canales / Capacidad
+#   Total canales         = suma de todas las cavas (incluye Pre-refri y Cava 7)
+#   Total capacidad       = suma sin Pre-refri ni Cava 7
 #   Total participación   = Total canales / Total capacidad
 #   Disponibilidad        = Total capacidad − Total canales
 #   % libre               = Disponibilidad / Total capacidad
-# Pre-refrigeración y Cava 7 se muestran y su inventario SÍ suma en «Canales en inventario»,
-# pero no entran al total de capacidad ni a participación/disponibilidad.
 CAVA_CAPACIDADES = [
     ("Cava de Pre-refrigeración", 200),
     ("Cava 1", 160),
@@ -2079,8 +2079,7 @@ def _armar_payload_inventario_cavas(
 ) -> dict:
     filas = []
     tot_cap = 0
-    tot_medias = 0       # suma TODAS las cavas (columna Canales en inventario)
-    tot_medias_cap = 0   # solo cavas de capacidad (participación / disponibilidad)
+    tot_medias = 0  # todas las cavas (planilla: inventario total incluye Pre-refri y Cava 7)
     for nom_cfg, capacidad in CAVA_CAPACIDADES:
         clave = _clave_cava_inventario(nom_cfg)
         st = stock_por_clave.get(clave or "") or {}
@@ -2092,7 +2091,6 @@ def _armar_payload_inventario_cavas(
         tot_medias += medias
         if cuenta_en_total:
             tot_cap += cap
-            tot_medias_cap += medias
         filas.append({
             "cava": st.get("cava") or nom_cfg,
             "capacidad": cap,
@@ -2104,10 +2102,11 @@ def _armar_payload_inventario_cavas(
             "cuenta_en_total": cuenta_en_total,
         })
 
+    # Planilla: Participación = Inventario(todas) / Capacidad(total sin Pre-refri ni C7)
+    #           Disponibilidad = Capacidad − Inventario(todas)
     tot_canales = tot_medias / 2.0
-    canales_para_cap = tot_medias_cap / 2.0
-    tot_pct = _pct_inventario_cava(canales_para_cap, tot_cap)
-    disponibilidad = tot_cap - canales_para_cap
+    tot_pct = _pct_inventario_cava(tot_canales, tot_cap)
+    disponibilidad = tot_cap - tot_canales
     libre_pct = _pct_inventario_cava(disponibilidad, tot_cap)
     momento_iso = momento.isoformat(timespec="seconds")
     return {
@@ -2146,7 +2145,7 @@ def get_inventario_cavas(
     """
     dt_momento, es_ahora = _parse_momento_inventario(momento, hace_horas)
     momento_iso = dt_momento.isoformat(timespec="seconds")
-    ck = ("inventario_cavas", "v6_sum_canales_todas", momento_iso if not es_ahora else "ahora")
+    ck = ("inventario_cavas", "v7_formulas_planilla", momento_iso if not es_ahora else "ahora")
     if not es_refresh(refresh) and not es_refresh(guardar):
         hit = cache_get(ck)
         if hit is not None:
