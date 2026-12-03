@@ -938,6 +938,7 @@
     <div style="display:flex;gap:0.5rem;margin-bottom:0.8rem;border-bottom:2px solid var(--vc);padding-bottom:0.45rem;">
       <button class="tab-btn active" id="benBtnResumen" type="button" onclick="switchBenTab('benTabResumen')">📊 Resumen</button>
       <button class="tab-btn" id="benBtnDetalle" type="button" onclick="switchBenTab('benTabDetalle');cargarBeneficioDetalle()">📋 Detalle animales</button>
+      <button class="tab-btn" id="benBtnPlanes" type="button" onclick="switchBenTab('benTabPlanes');cargarBeneficioPlanes()">🗂️ Planes de faena</button>
       <button class="tab-btn" id="benBtnConfig" type="button" onclick="switchBenTab('benTabConfig');cargarConfigBeneficioOpl()">⚙️ Configuración</button>
     </div>
     <div id="benTabResumen">
@@ -974,6 +975,34 @@
           <tbody id="benDetalleBody">
             <tr><td colspan="7" class="empty-state">Cargando…</td></tr>
           </tbody>
+        </table>
+      </div>
+    </div>
+    <div id="benTabPlanes" style="display:none;">
+      <p style="font-size:0.8rem;color:var(--gris);margin-bottom:0.55rem;">
+        Planes SIRT del día (<code>plan_faena</code>). <strong>Vigentes</strong> = siguen en el plan del día;
+        <strong>Fuera</strong> = sacadas (fin de vigencia vacío / otro día).
+      </p>
+      <div class="table-wrap" style="max-height:520px;overflow:auto;">
+        <table style="font-size:0.84rem;">
+          <thead>
+            <tr>
+              <th>ID plan</th>
+              <th>Hora</th>
+              <th>Estado</th>
+              <th>Usuario</th>
+              <th class="num">En plan</th>
+              <th class="num">Vigentes</th>
+              <th class="num">Fuera</th>
+              <th class="num">Insensib.</th>
+              <th class="num">Pend.</th>
+              <th class="num">%</th>
+            </tr>
+          </thead>
+          <tbody id="benPlanesBody">
+            <tr><td colspan="10" class="empty-state">Abre esta pestaña para cargar…</td></tr>
+          </tbody>
+          <tfoot id="benPlanesFoot"></tfoot>
         </table>
       </div>
     </div>
@@ -1926,14 +1955,19 @@ document.addEventListener('click', (e) => {
 // ═══════════════════════════════════════════════════
 // BENEFICIO (plan de faena / insensibilizado)
 // ═══════════════════════════════════════════════════
-const BEN = { data: null, detalle: null, abiertos: new Set() };
+const BEN = { data: null, detalle: null, planes: null, abiertos: new Set() };
 
 function switchBenTab(id) {
-  ['benTabResumen', 'benTabDetalle', 'benTabConfig'].forEach(t => {
+  ['benTabResumen', 'benTabDetalle', 'benTabPlanes', 'benTabConfig'].forEach(t => {
     const el = $(t);
     if (el) el.style.display = t === id ? '' : 'none';
   });
-  const map = { benTabResumen: 'benBtnResumen', benTabDetalle: 'benBtnDetalle', benTabConfig: 'benBtnConfig' };
+  const map = {
+    benTabResumen: 'benBtnResumen',
+    benTabDetalle: 'benBtnDetalle',
+    benTabPlanes: 'benBtnPlanes',
+    benTabConfig: 'benBtnConfig',
+  };
   Object.keys(map).forEach(k => {
     const b = $(map[k]);
     if (b) b.classList.toggle('active', k === id);
@@ -1960,6 +1994,7 @@ async function cargarBeneficio(force) {
     const j = await apiFetch(API(`/beneficio?fecha_plan=${encodeURIComponent(fecha)}`));
     BEN.data = j;
     BEN.detalle = null;
+    BEN.planes = null;
     const sel = $('benFiltroOpl');
     if (sel) {
       const cur = sel.value;
@@ -2103,6 +2138,56 @@ async function cargarBeneficioDetalle(cliente) {
     }
   } catch (e) {
     if (tb) tb.innerHTML = `<tr><td colspan="7" class="empty-state" style="color:#991b1b;">${escHtml(e.message)}</td></tr>`;
+  }
+}
+
+async function cargarBeneficioPlanes() {
+  const fecha = benFecha();
+  const tb = $('benPlanesBody');
+  const tf = $('benPlanesFoot');
+  if (tb) tb.innerHTML = '<tr><td colspan="10" class="empty-state">Cargando…</td></tr>';
+  if (tf) tf.innerHTML = '';
+  try {
+    const j = await apiFetch(API(`/beneficio/planes?fecha_plan=${encodeURIComponent(fecha)}`));
+    BEN.planes = j;
+    const planes = j.planes || [];
+    const t = j.totales || {};
+    if (!planes.length) {
+      if (tb) tb.innerHTML = '<tr><td colspan="10" class="empty-state">Sin planes de faena en esa fecha.</td></tr>';
+      return;
+    }
+    if (tb) {
+      tb.innerHTML = planes.map(p => {
+        const est = p.cerrado
+          ? '<span style="color:#065f46;font-weight:700;">Cerrado</span>'
+          : '<span style="color:#b45309;font-weight:700;">Abierto</span>';
+        return `<tr>
+          <td style="font-family:monospace;font-weight:700;">${escHtml(p.id_plan)}</td>
+          <td>${escHtml(p.hora_plan || '—')}</td>
+          <td>${est}</td>
+          <td>${escHtml(p.user_name || '—')}</td>
+          <td class="num">${p.reses_en_plan || 0}</td>
+          <td class="num" style="font-weight:700;">${p.reses_vigentes || 0}</td>
+          <td class="num">${p.reses_fuera || 0}</td>
+          <td class="num">${p.reses_insensibilizadas || 0}</td>
+          <td class="num">${p.reses_pendientes || 0}</td>
+          <td class="num">${p.progreso_pct || 0}%</td>
+        </tr>`;
+      }).join('');
+    }
+    if (tf) {
+      tf.innerHTML = `<tr style="background:#ecfdf5;font-weight:800;">
+        <td colspan="4">Total · ${planes.length} plan(es)</td>
+        <td class="num">${t.reses_en_plan || 0}</td>
+        <td class="num">${t.reses_vigentes || 0}</td>
+        <td class="num">${t.reses_fuera || 0}</td>
+        <td class="num">${t.reses_insensibilizadas || 0}</td>
+        <td class="num">${t.reses_pendientes || 0}</td>
+        <td class="num"></td>
+      </tr>`;
+    }
+  } catch (e) {
+    if (tb) tb.innerHTML = `<tr><td colspan="10" class="empty-state" style="color:#991b1b;">${escHtml(e.message)}</td></tr>`;
   }
 }
 

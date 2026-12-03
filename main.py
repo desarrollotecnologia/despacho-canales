@@ -3642,6 +3642,90 @@ def get_beneficio_detalle(fecha_plan: Optional[str] = None, cliente: Optional[st
     }
 
 
+@app.get("/api/beneficio/planes")
+def get_beneficio_planes(fecha_plan: Optional[str] = None):
+    """
+    Listado de planes de faena SIRT del día (uno o varios registros plan_faena).
+    Vigentes = fecha_fin_vigencia = fecha_plan (misma regla que el resumen Beneficio).
+    """
+    fecha = _beneficio_fecha_plan(fecha_plan)
+    rows = safe_query(
+        """
+        SELECT
+            pf.id                                   AS id_plan,
+            pf.fecha_plan,
+            pf.hora_plan,
+            pf.cerrado,
+            pf.user_name,
+            pf.fecha_registro,
+            COUNT(DISTINCT pfp.id_producto)::int    AS reses_en_plan,
+            COUNT(DISTINCT pfp.id_producto) FILTER (
+                WHERE pfp.fecha_fin_vigencia IS NOT NULL
+                  AND pfp.fecha_fin_vigencia = pf.fecha_plan
+            )::int                                  AS reses_vigentes,
+            COUNT(DISTINCT pfp.id_producto) FILTER (
+                WHERE pfp.fecha_fin_vigencia IS NULL
+                   OR pfp.fecha_fin_vigencia <> pf.fecha_plan
+            )::int                                  AS reses_fuera,
+            COUNT(DISTINCT pfp.id_producto) FILTER (
+                WHERE pfp.fecha_fin_vigencia IS NOT NULL
+                  AND pfp.fecha_fin_vigencia = pf.fecha_plan
+                  AND p.fecha_insensibilizacion IS NOT NULL
+            )::int                                  AS reses_insensibilizadas
+        FROM trazabilidad_proceso.plan_faena pf
+        LEFT JOIN trazabilidad_proceso.plan_faena_producto pfp
+          ON pfp.id_plan_faena = pf.id
+        LEFT JOIN trazabilidad_proceso.producto p
+          ON p.id = pfp.id_producto
+        WHERE pf.fecha_plan = %s
+        GROUP BY pf.id, pf.fecha_plan, pf.hora_plan, pf.cerrado, pf.user_name, pf.fecha_registro
+        ORDER BY pf.id
+        """,
+        (fecha,),
+        "beneficio.planes",
+    )
+    planes = []
+    tot_plan = tot_vig = tot_fuera = tot_ins = 0
+    for r in rows or []:
+        en_plan = int(r.get("reses_en_plan") or 0)
+        vig = int(r.get("reses_vigentes") or 0)
+        fuera = int(r.get("reses_fuera") or 0)
+        ins = int(r.get("reses_insensibilizadas") or 0)
+        pend = max(0, vig - ins)
+        tot_plan += en_plan
+        tot_vig += vig
+        tot_fuera += fuera
+        tot_ins += ins
+        hora = r.get("hora_plan")
+        planes.append({
+            "id_plan": r.get("id_plan"),
+            "fecha_plan": str(r.get("fecha_plan") or fecha),
+            "hora_plan": str(hora)[:8] if hora is not None else None,
+            "cerrado": bool(r.get("cerrado")),
+            "user_name": r.get("user_name") or "",
+            "fecha_registro": str(r.get("fecha_registro") or "")[:10] or None,
+            "reses_en_plan": en_plan,
+            "reses_vigentes": vig,
+            "reses_fuera": fuera,
+            "reses_insensibilizadas": ins,
+            "reses_pendientes": pend,
+            "progreso_pct": round(100.0 * ins / vig, 1) if vig else 0.0,
+        })
+    return {
+        "success": True,
+        "fecha_plan": fecha,
+        "total_planes": len(planes),
+        "totales": {
+            "reses_en_plan": tot_plan,
+            "reses_vigentes": tot_vig,
+            "reses_fuera": tot_fuera,
+            "reses_insensibilizadas": tot_ins,
+            "reses_pendientes": max(0, tot_vig - tot_ins),
+        },
+        "planes": planes,
+    }
+
+
 @app.get("/api/beneficio/opl/propietarios")
 def get_beneficio_opl_propietarios(fecha_plan: Optional[str] = None):
     """Propietarios del plan con su OPL de Beneficio (para Configuración)."""
