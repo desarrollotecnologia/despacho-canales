@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+import hashlib
 import os
 import re
 import time
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from threading import Lock
-from typing import Optional, List
+from typing import Optional, List, Dict, Any, Tuple
 from urllib.parse import quote
 from pathlib import Path
 
@@ -24,6 +25,7 @@ import psycopg2
 import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 import apps_script_local
+import db_gestor
 import etiquetas
 import usability
 
@@ -3711,6 +3713,8 @@ def get_beneficio_planes(fecha_plan: Optional[str] = None):
             "reses_pendientes": pend,
             "progreso_pct": round(100.0 * ins / vig, 1) if vig else 0.0,
         })
+    _beneficio_anotar_reimpresion(planes, fecha)
+    alertas = [p for p in planes if p.get("alerta_reimpresion")]
     return {
         "success": True,
         "fecha_plan": fecha,
@@ -3722,7 +3726,498 @@ def get_beneficio_planes(fecha_plan: Optional[str] = None):
             "reses_insensibilizadas": tot_ins,
             "reses_pendientes": max(0, tot_vig - tot_ins),
         },
+        "alertas_reimpresion": [
+            {
+                "id_plan": a["id_plan"],
+                "motivo": a.get("alerta_reimpresion"),
+                "cerrado": a.get("cerrado"),
+            }
+            for a in alertas
+        ],
         "planes": planes,
+    }
+
+
+_BEN_PLAN_SCHEMA_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_BEN_PLAN_SCHEMA_TTL = 600
+
+
+def _beneficio_fingerprint(codigos: List[str]) -> str:
+    raw = "|".join(sorted({str(c).strip() for c in (codigos or []) if str(c).strip()}))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _beneficio_anotar_reimpresion(planes: List[dict], fecha: str) -> None:
+    impresos = apps_script_local.listBeneficioPlanImpresiones(fecha).get("items") or {}
+    rows = safe_query(
+        """
+        SELECT
+            pf.id AS id_plan,
+            pfp.id_producto::text AS codigo
+        FROM trazabilidad_proceso.plan_faena pf
+        JOIN trazabilidad_proceso.plan_faena_producto pfp
+          ON pfp.id_plan_faena = pf.id
+        WHERE pf.fecha_plan = %s
+          AND pfp.fecha_fin_vigencia IS NOT NULL
+          AND pfp.fecha_fin_vigencia = pf.fecha_plan
+        """,
+        (fecha,),
+        "beneficio.plan_codigos_dia",
+    )
+    by_plan: Dict[int, List[str]] = {}
+    for r in rows or []:
+        try:
+            pid = int(r.get("id_plan"))
+        except (TypeError, ValueError):
+            continue
+        cod = str(r.get("codigo") or "").strip()
+        if not cod:
+            continue
+        by_plan.setdefault(pid, []).append(cod)
+    for p in planes or []:
+        pid = p.get("id_plan")
+        try:
+            pid_i = int(pid)
+        except (TypeError, ValueError):
+            continue
+        prev = impresos.get(pid_i)
+        p["impreso_en"] = (prev or {}).get("printed_at")
+        p["fingerprint_impreso"] = (prev or {}).get("fingerprint")
+        p["alerta_reimpresion"] = None
+        if not prev:
+            continue
+        fp_now = _beneficio_fingerprint(by_plan.get(pid_i) or [])
+        p["fingerprint_actual"] = fp_now
+        if fp_now != prev.get("fingerprint"):
+            if p.get("cerrado"):
+                p["alerta_reimpresion"] = "Cambió el listado de animales tras la última impresión"
+            else:
+                p["alerta_reimpresion"] = "Plan reabierto / modificado después de imprimir"
+
+
+def _beneficio_emergencia_like() -> str:
+    """Patrón ILIKE/LIKE para puesto o destino de sacrificio de emergencia."""
+    raw = (os.getenv("BENEFICIO_EMERGENCIA_ILIKE") or "%EMERGENCIA%").strip()
+    if not raw:
+        raw = "%EMERGENCIA%"
+    return raw.upper() if "%" in raw else f"%{raw.upper()}%"
+
+
+def _beneficio_ident_ok(name: Optional[str]) -> bool:
+    return bool(name) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(name) or "") is not None
+
+
+def _beneficio_pick_col(cols: set, candidates: List[str]) -> Optional[str]:
+    lower = {c.lower(): c for c in cols if _beneficio_ident_ok(c)}
+    for cand in candidates:
+        if cand.lower() in lower:
+            return lower[cand.lower()]
+    return None
+
+
+def _beneficio_plan_schema() -> Dict[str, Any]:
+    now = time.time()
+    if _BEN_PLAN_SCHEMA_CACHE["data"] and (now - float(_BEN_PLAN_SCHEMA_CACHE["ts"] or 0)) < _BEN_PLAN_SCHEMA_TTL:
+        return _BEN_PLAN_SCHEMA_CACHE["data"]
+    rows = safe_query(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'trazabilidad_proceso'
+          AND (
+            table_name IN ('producto', 'plan_faena', 'plan_faena_producto', 'parte_producto', 'destino')
+            OR table_name ILIKE '%corral%'
+            OR table_name ILIKE '%ingreso%'
+            OR column_name ILIKE '%beneficio%'
+            OR column_name ILIKE '%corral%'
+            OR column_name ILIKE '%llegada%'
+            OR column_name ILIKE '%pesaje%'
+          )
+        ORDER BY table_name, ordinal_position
+        """,
+        None,
+        "beneficio.plan_schema",
+    )
+    by_table: Dict[str, set] = {}
+    for r in rows or []:
+        t = str(r.get("table_name") or "")
+        c = str(r.get("column_name") or "")
+        if not t or not c:
+            continue
+        by_table.setdefault(t, set()).add(c)
+    prod_cols = by_table.get("producto") or set()
+    col_sexo = _beneficio_pick_col(prod_cols, ["sexo"])
+    col_benef = _beneficio_pick_col(
+        prod_cols,
+        [
+            "fecha_hora_beneficio",
+            "fecha_beneficio",
+            "hora_beneficio",
+            "fecha_para_beneficio",
+            "fecha_minima_beneficio",
+            "fecha_aptitud_beneficio",
+        ],
+    )
+    col_llegada = _beneficio_pick_col(
+        prod_cols,
+        [
+            "fecha_llegada",
+            "fecha_llegada_planta",
+            "fecha_ingreso_planta",
+            "fecha_ingreso_corral",
+            "fecha_ingreso",
+            "fecha_pesaje",
+            "fecha_registro",
+        ],
+    )
+    corral_table = None
+    corral_prod_col = None
+    corral_fecha_col = None
+    for tname, cols in by_table.items():
+        if "corral" not in tname.lower():
+            continue
+        prod_c = _beneficio_pick_col(cols, ["id_producto", "producto_id", "codigo_producto"])
+        fecha_c = _beneficio_pick_col(
+            cols,
+            ["fecha_ingreso", "fecha_llegada", "fecha_registro", "fecha_entrada", "created_at"],
+        )
+        if prod_c and fecha_c and _beneficio_ident_ok(tname):
+            corral_table = tname
+            corral_prod_col = prod_c
+            corral_fecha_col = fecha_c
+            break
+    data = {
+        "by_table": {k: sorted(v) for k, v in by_table.items()},
+        # sexo existe en producto (ya se usa en planilla); si el catálogo no respondió, igual se usa.
+        "col_sexo": col_sexo or "sexo",
+        "col_beneficio": col_benef,
+        "col_llegada": col_llegada,
+        "corral_table": corral_table,
+        "corral_prod_col": corral_prod_col,
+        "corral_fecha_col": corral_fecha_col,
+        "descanso_horas": float(os.getenv("BENEFICIO_DESCANSO_HORAS", "0") or 0),
+    }
+    _BEN_PLAN_SCHEMA_CACHE["ts"] = now
+    _BEN_PLAN_SCHEMA_CACHE["data"] = data
+    return data
+
+
+def _fmt_horas_corrales(seconds: Optional[float]) -> Optional[str]:
+    if seconds is None:
+        return None
+    try:
+        sec = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return None
+    hrs, rem = divmod(sec, 3600)
+    mins = rem // 60
+    return f"{hrs} hrs, {mins} min"
+
+
+def _fmt_dt_beneficio(val) -> Tuple[Optional[str], Optional[str]]:
+    if val is None or val == "":
+        return None, None
+    if isinstance(val, datetime):
+        dt = val
+    elif isinstance(val, date) and not isinstance(val, datetime):
+        return val.strftime("%d/%m/%Y"), None
+    else:
+        s = str(val).strip()
+        dt = None
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d",
+        ):
+            try:
+                dt = datetime.strptime(s[:26], fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            return s, None
+    return dt.strftime("%d/%m/%Y"), dt.strftime("%I:%M %p").lstrip("0").replace("AM", "a. m.").replace("PM", "p. m.")
+
+
+def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
+    schema = _beneficio_plan_schema()
+    meta = safe_query(
+        """
+        SELECT id, fecha_plan, hora_plan, cerrado, user_name, fecha_registro
+        FROM trazabilidad_proceso.plan_faena
+        WHERE id = %s
+        """,
+        (int(id_plan),),
+        "beneficio.plan_meta",
+    )
+    if not meta:
+        raise HTTPException(status_code=404, detail=f"Plan {id_plan} no encontrado")
+    plan = meta[0]
+    fecha_plan = str(plan.get("fecha_plan") or "")[:10]
+
+    sexo_sql = f"prod.{schema['col_sexo']}" if schema.get("col_sexo") else "NULL"
+    benef_sql = f"prod.{schema['col_beneficio']}" if schema.get("col_beneficio") else "NULL"
+    llegada_sql = f"prod.{schema['col_llegada']}" if schema.get("col_llegada") else "NULL"
+
+    corral_join = ""
+    corral_select = "NULL::timestamp AS fecha_corral"
+    if schema.get("corral_table") and schema.get("corral_prod_col") and schema.get("corral_fecha_col"):
+        t = schema["corral_table"]
+        pc = schema["corral_prod_col"]
+        fc = schema["corral_fecha_col"]
+        corral_join = f"""
+        LEFT JOIN LATERAL (
+            SELECT c.{fc} AS fecha_corral
+            FROM trazabilidad_proceso.{t} c
+            WHERE c.{pc}::text = a.id_producto::text
+            ORDER BY c.{fc} ASC NULLS LAST
+            LIMIT 1
+        ) cor ON TRUE
+        """
+        corral_select = "cor.fecha_corral AS fecha_corral"
+
+    rows = safe_query(
+        f"""
+        WITH animales AS (
+            SELECT pfp.id_producto, MIN(pfp.secuencia) AS secuencia
+            FROM trazabilidad_proceso.plan_faena pf
+            JOIN trazabilidad_proceso.plan_faena_producto pfp
+              ON pfp.id_plan_faena = pf.id
+            WHERE pf.id = %s
+              AND pfp.fecha_fin_vigencia IS NOT NULL
+              AND pfp.fecha_fin_vigencia = pf.fecha_plan
+            GROUP BY pfp.id_producto
+        )
+        SELECT
+            a.id_producto::text AS codigo_animal,
+            a.secuencia,
+            COALESCE(NULLIF(TRIM(e.nombre), ''), '(sin propietario)') AS cliente,
+            {sexo_sql} AS sexo,
+            {benef_sql} AS fecha_beneficio_raw,
+            {llegada_sql} AS fecha_llegada_raw,
+            {corral_select},
+            COALESCE(
+                (
+                    SELECT NULLIF(TRIM(pp.con_destino), '')
+                    FROM trazabilidad_proceso.parte_producto pp
+                    WHERE pp.id_producto::text = a.id_producto::text
+                      AND pp.id_tipo_parte_producto IN (4, 5)
+                      AND NULLIF(TRIM(pp.con_destino), '') IS NOT NULL
+                    ORDER BY pp.id
+                    LIMIT 1
+                ),
+                'CAVA'
+            ) AS destino_media,
+            EXISTS (
+                SELECT 1
+                FROM trazabilidad_proceso.parte_producto pp
+                LEFT JOIN trazabilidad_proceso.parte_producto_empresa ppe
+                  ON ppe.id_parte_producto = pp.id
+                 AND ppe.id_producto::text = pp.id_producto::text
+                LEFT JOIN trazabilidad_proceso.parte_producto_empresa_local ppel
+                  ON ppel.id_parte_producto_empresa = ppe.id
+                LEFT JOIN organizaciones.sucursal s
+                  ON s.id = ppel.id_local
+                WHERE pp.id_producto::text = a.id_producto::text
+                  AND (
+                    UPPER(COALESCE(s.nombre, '')) LIKE %s
+                    OR UPPER(COALESCE(pp.con_destino, '')) LIKE %s
+                    OR UPPER(COALESCE(pp.observaciones, '')) LIKE %s
+                  )
+            ) AS es_emergencia,
+            (
+                SELECT NULLIF(TRIM(s.nombre), '')
+                FROM trazabilidad_proceso.parte_producto pp
+                JOIN trazabilidad_proceso.parte_producto_empresa ppe
+                  ON ppe.id_parte_producto = pp.id
+                 AND ppe.id_producto::text = pp.id_producto::text
+                JOIN trazabilidad_proceso.parte_producto_empresa_local ppel
+                  ON ppel.id_parte_producto_empresa = ppe.id
+                JOIN organizaciones.sucursal s
+                  ON s.id = ppel.id_local
+                WHERE pp.id_producto::text = a.id_producto::text
+                  AND UPPER(COALESCE(s.nombre, '')) LIKE %s
+                ORDER BY pp.id
+                LIMIT 1
+            ) AS puesto_emergencia
+        FROM animales a
+        LEFT JOIN trazabilidad_proceso.producto prod ON prod.id::text = a.id_producto::text
+        LEFT JOIN trazabilidad_proceso.producto_empresa pe
+          ON pe.id_producto = a.id_producto AND pe.activo = true
+        LEFT JOIN organizaciones.empresa e ON e.id = pe.id_empresa
+        {corral_join}
+        ORDER BY a.secuencia NULLS LAST, a.id_producto
+        """,
+        (
+            int(id_plan),
+            _beneficio_emergencia_like(),
+            _beneficio_emergencia_like(),
+            _beneficio_emergencia_like(),
+            _beneficio_emergencia_like(),
+        ),
+        "beneficio.plan_impresion",
+    )
+
+    descanso_h = float(schema.get("descanso_horas") or 0)
+    animales = []
+    for i, r in enumerate(rows or [], 1):
+        llegada = r.get("fecha_corral") or r.get("fecha_llegada_raw")
+        benef_raw = r.get("fecha_beneficio_raw")
+        if benef_raw is None and llegada is not None and descanso_h > 0:
+            try:
+                if isinstance(llegada, datetime):
+                    benef_raw = llegada + timedelta(hours=descanso_h)
+                else:
+                    benef_raw = None
+            except Exception:
+                benef_raw = None
+        if benef_raw is None:
+            benef_raw = llegada
+        fecha_b, hora_b = _fmt_dt_beneficio(benef_raw)
+        secs = None
+        if llegada is not None:
+            try:
+                if isinstance(llegada, datetime):
+                    secs = (datetime.now() - llegada).total_seconds()
+                elif isinstance(llegada, str):
+                    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                        try:
+                            dt = datetime.strptime(llegada[:26], fmt)
+                            secs = (datetime.now() - dt).total_seconds()
+                            break
+                        except ValueError:
+                            continue
+            except Exception:
+                secs = None
+        sexo = (r.get("sexo") or "").strip()
+        if sexo.upper() in ("M", "MACHO", "1"):
+            sexo = "Macho"
+        elif sexo.upper() in ("H", "HEMBRA", "F", "2"):
+            sexo = "Hembra"
+        dest = (r.get("destino_media") or "CAVA").strip() or "CAVA"
+        if "CAVA" in dest.upper() and dest.upper() not in ("CAVA", "CAVA CV"):
+            # Normaliza destinos largos tipo "CAVA ..." a etiqueta corta de planilla
+            if dest.upper().startswith("CAVA"):
+                dest = "CAVA"
+        es_emerg = bool(r.get("es_emergencia"))
+        puesto_em = (r.get("puesto_emergencia") or "").strip()
+        if not es_emerg and "EMERGENCIA" in dest.upper():
+            es_emerg = True
+        if es_emerg and dest.upper() in ("CAVA", "CAVA CV"):
+            dest_mostrar = f"{dest} · EMERGENCIA"
+        else:
+            dest_mostrar = dest
+        animales.append({
+            "n": i,
+            "codigo_animal": r.get("codigo_animal"),
+            "cliente": (r.get("cliente") or "").strip(),
+            "sexo": sexo or "—",
+            "destino_media": dest_mostrar,
+            "es_emergencia": es_emerg,
+            "puesto_emergencia": puesto_em or ("CAVA EMERGENCIA" if es_emerg else None),
+            "etiqueta_emergencia": (
+                "Sacrificio de emergencia" if es_emerg else None
+            ),
+            "fecha_beneficio": fecha_b,
+            "hora_beneficio": hora_b,
+            "fecha_hora_beneficio": (
+                f"{fecha_b} {hora_b}".strip() if fecha_b or hora_b else None
+            ),
+            "horas_en_corrales": _fmt_horas_corrales(secs),
+            "fecha_llegada": str(llegada) if llegada is not None else None,
+        })
+
+    codigos = [a["codigo_animal"] for a in animales if a.get("codigo_animal")]
+    fingerprint = _beneficio_fingerprint(codigos)
+    prev = apps_script_local.getBeneficioPlanImpresion(int(id_plan))
+    alerta = None
+    if prev.get("success") and prev.get("fingerprint") and prev["fingerprint"] != fingerprint:
+        alerta = (
+            "Cambió el listado de animales tras la última impresión"
+            if bool(plan.get("cerrado"))
+            else "Plan reabierto / modificado después de imprimir"
+        )
+
+    return {
+        "success": True,
+        "id_plan": int(id_plan),
+        "fecha_plan": fecha_plan,
+        "hora_plan": str(plan.get("hora_plan") or "")[:8] or None,
+        "cerrado": bool(plan.get("cerrado")),
+        "user_name": plan.get("user_name") or "",
+        "fingerprint": fingerprint,
+        "alerta_reimpresion": alerta,
+        "impreso_en": prev.get("printed_at") if prev.get("success") else None,
+        "fuentes": {
+            "sexo": schema.get("col_sexo"),
+            "fecha_beneficio": schema.get("col_beneficio"),
+            "fecha_llegada": schema.get("col_llegada"),
+            "corral": (
+                f"{schema.get('corral_table')}.{schema.get('corral_fecha_col')}"
+                if schema.get("corral_table")
+                else None
+            ),
+            "descanso_horas": schema.get("descanso_horas"),
+        },
+        "total": len(animales),
+        "total_emergencia": sum(1 for a in animales if a.get("es_emergencia")),
+        "animales": animales,
+        "papel_default": (db_gestor.get_setting("beneficio_plan_papel") or "media_carta"),
+    }
+
+
+@app.get("/api/beneficio/planes/schema")
+def get_beneficio_planes_schema():
+    """Diagnóstico: columnas SIRT detectadas para impresión de planes."""
+    return {"success": True, **_beneficio_plan_schema()}
+
+
+@app.get("/api/beneficio/planes/{id_plan}/impresion")
+def get_beneficio_plan_impresion(id_plan: int):
+    """
+    Datos para las 2 hojas de impresión de un plan:
+    1) fecha/hora para beneficio
+    2) horas en corrales
+    """
+    return _beneficio_plan_impresion_data(int(id_plan))
+
+
+class BeneficioPlanImprimirIn(BaseModel):
+    papel: str = "media_carta"
+    usuario: Optional[str] = None
+    fingerprint: Optional[str] = None
+
+
+@app.post("/api/beneficio/planes/{id_plan}/impresion")
+def post_beneficio_plan_impresion(id_plan: int, payload: BeneficioPlanImprimirIn):
+    """Registra la impresión (huella) para detectar cambios posteriores."""
+    data = _beneficio_plan_impresion_data(int(id_plan))
+    if not data.get("cerrado"):
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se registra impresión de planes cerrados",
+        )
+    papel = (payload.papel or "media_carta").strip().lower()
+    if papel not in ("carta", "media_carta"):
+        papel = "media_carta"
+    db_gestor.set_setting("beneficio_plan_papel", papel)
+    fp = payload.fingerprint or data.get("fingerprint")
+    saved = apps_script_local.saveBeneficioPlanImpresion(
+        id_plan=int(id_plan),
+        fecha_plan=data.get("fecha_plan"),
+        fingerprint=fp,
+        papel=papel,
+        usuario=payload.usuario or "",
+    )
+    return {
+        "success": True,
+        "id_plan": int(id_plan),
+        "papel": papel,
+        "fingerprint": fp,
+        "printed_at": saved.get("printed_at"),
+        "alerta_reimpresion": data.get("alerta_reimpresion"),
     }
 
 

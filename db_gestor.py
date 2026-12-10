@@ -204,6 +204,17 @@ CREATE TABLE IF NOT EXISTS inventario_cavas_snapshot (
 );
 CREATE INDEX IF NOT EXISTS idx_inv_cavas_snap_momento
     ON inventario_cavas_snapshot(momento);
+
+CREATE TABLE IF NOT EXISTS beneficio_plan_impresion (
+    id_plan INTEGER PRIMARY KEY,
+    fecha_plan TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    papel TEXT NOT NULL DEFAULT 'media_carta',
+    printed_at TEXT NOT NULL,
+    usuario TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ben_plan_imp_fecha
+    ON beneficio_plan_impresion(fecha_plan);
 """
 
 MYSQL_SCHEMA_SQL = """
@@ -293,6 +304,16 @@ CREATE TABLE IF NOT EXISTS inventario_cavas_snapshot (
     origen VARCHAR(32) NOT NULL DEFAULT 'ahora',
     payload LONGTEXT NOT NULL,
     INDEX idx_inv_cavas_snap_momento (momento)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS beneficio_plan_impresion (
+    id_plan BIGINT NOT NULL PRIMARY KEY,
+    fecha_plan VARCHAR(16) NOT NULL,
+    fingerprint VARCHAR(128) NOT NULL,
+    papel VARCHAR(32) NOT NULL DEFAULT 'media_carta',
+    printed_at VARCHAR(32) NOT NULL,
+    usuario VARCHAR(128),
+    INDEX idx_ben_plan_imp_fecha (fecha_plan)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """
 
@@ -1371,6 +1392,87 @@ def list_inventario_cavas_snapshots(limit: int = 50) -> List[Dict[str, Any]]:
     ]
 
 
+def upsert_beneficio_plan_impresion(
+    id_plan: int,
+    fecha_plan: str,
+    fingerprint: str,
+    papel: str = "media_carta",
+    usuario: str = "",
+) -> Dict[str, Any]:
+    printed_at = _now()[:32]
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO beneficio_plan_impresion(
+                id_plan, fecha_plan, fingerprint, papel, printed_at, usuario
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(id_plan),
+                (fecha_plan or "")[:16],
+                (fingerprint or "")[:128],
+                (papel or "media_carta")[:32],
+                printed_at,
+                (usuario or "")[:128] or None,
+            ),
+        )
+    return {
+        "id_plan": int(id_plan),
+        "fecha_plan": (fecha_plan or "")[:16],
+        "fingerprint": (fingerprint or "")[:128],
+        "papel": (papel or "media_carta")[:32],
+        "printed_at": printed_at,
+        "usuario": (usuario or "")[:128] or None,
+    }
+
+
+def get_beneficio_plan_impresion(id_plan: int) -> Optional[Dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id_plan, fecha_plan, fingerprint, papel, printed_at, usuario
+            FROM beneficio_plan_impresion
+            WHERE id_plan=?
+            """,
+            (int(id_plan),),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id_plan": int(row["id_plan"]),
+        "fecha_plan": row["fecha_plan"],
+        "fingerprint": row["fingerprint"],
+        "papel": row["papel"],
+        "printed_at": row["printed_at"],
+        "usuario": row["usuario"],
+    }
+
+
+def list_beneficio_plan_impresiones(fecha_plan: str) -> Dict[int, Dict[str, Any]]:
+    fecha = (fecha_plan or "")[:16]
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id_plan, fecha_plan, fingerprint, papel, printed_at, usuario
+            FROM beneficio_plan_impresion
+            WHERE fecha_plan=?
+            """,
+            (fecha,),
+        ).fetchall()
+    out: Dict[int, Dict[str, Any]] = {}
+    for row in rows or []:
+        pid = int(row["id_plan"])
+        out[pid] = {
+            "id_plan": pid,
+            "fecha_plan": row["fecha_plan"],
+            "fingerprint": row["fingerprint"],
+            "papel": row["papel"],
+            "printed_at": row["printed_at"],
+            "usuario": row["usuario"],
+        }
+    return out
+
+
 def get_inventario_cavas_snapshot(snap_id: int) -> Optional[Dict[str, Any]]:
     with get_conn() as conn:
         row = conn.execute(
@@ -1500,6 +1602,7 @@ TABLES = (
     "historico_operacion",
     "override_pieza",
     "inventario_cavas_snapshot",
+    "beneficio_plan_impresion",
 )
 
 

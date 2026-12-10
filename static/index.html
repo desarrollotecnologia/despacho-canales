@@ -268,6 +268,31 @@
     .view-detail.active{display:block;}
     .back-btn{background:none;border:none;color:var(--vp);font-size:1rem;font-weight:600;cursor:pointer;margin-bottom:1.5rem;display:flex;align-items:center;gap:0.3rem;}
 
+    /* Impresión planes de faena */
+    .ben-print-modal{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.45);display:flex;align-items:flex-start;justify-content:center;padding:1.2rem;overflow:auto;}
+    .ben-print-dialog{background:#fff;border-radius:14px;width:min(1100px,96vw);max-height:92vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.25);padding:1rem 1.1rem 1.4rem;}
+    .ben-print-toolbar{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem;padding-bottom:.55rem;border-bottom:1px solid #e5e7eb;}
+    .ben-print-sheet{page-break-after:always;margin-bottom:1.4rem;}
+    .ben-print-sheet:last-child{page-break-after:auto;margin-bottom:0;}
+    .ben-print-sheet h3{margin:0 0 .45rem;font-size:1rem;color:#0f172a;display:flex;justify-content:space-between;gap:1rem;align-items:baseline;}
+    .ben-print-table{width:100%;border-collapse:collapse;font-size:0.78rem;}
+    .ben-print-table th,.ben-print-table td{border:1px solid #334155;padding:0.22rem 0.35rem;text-align:left;vertical-align:middle;}
+    .ben-print-table th{background:#1d4ed8;color:#fff;font-weight:700;}
+    .ben-print-table td.fecha-ben{background:#dcfce7;}
+    .ben-print-table .num{text-align:center;width:2.2rem;}
+    .ben-print-table tr.emergencia{background:#ffedd5;}
+    .ben-print-table tr.emergencia td{border-color:#c2410c;}
+    .ben-badge-emerg{display:inline-block;margin-left:0.35rem;padding:0.05rem 0.35rem;border-radius:4px;background:#c2410c;color:#fff;font-size:0.68rem;font-weight:800;letter-spacing:0.02em;vertical-align:middle;}
+    .ben-print-legend{font-size:0.78rem;color:#9a3412;margin:0 0 0.45rem;font-weight:700;}
+    @media print{
+      body *{visibility:hidden !important;}
+      #benPlanPrintModal,#benPlanPrintModal *{visibility:visible !important;}
+      #benPlanPrintModal{position:static !important;inset:auto !important;background:none !important;padding:0 !important;overflow:visible !important;display:block !important;}
+      .ben-print-dialog{box-shadow:none !important;border-radius:0 !important;width:100% !important;max-height:none !important;padding:0 !important;}
+      .no-print{display:none !important;}
+    }
+    @page{size:letter landscape;margin:8mm;}
+
     /* TABS */
     .tabs-bar{display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:1.5rem;border-bottom:2px solid var(--vc);padding-bottom:0.5rem;}
     .tab-btn{padding:0.6rem 1.4rem;border-radius:30px 30px 0 0;border:none;font-weight:600;font-size:0.9rem;cursor:pointer;transition:all 0.2s;background:var(--fondo);color:var(--gris);}
@@ -982,7 +1007,9 @@
       <p style="font-size:0.8rem;color:var(--gris);margin-bottom:0.55rem;">
         Planes SIRT del día (<code>plan_faena</code>). <strong>Vigentes</strong> = siguen en el plan del día;
         <strong>Fuera</strong> = sacadas (fin de vigencia vacío / otro día).
+        En planes <strong>cerrados</strong> puedes ver e imprimir las 2 hojas (hora de beneficio / horas en corrales).
       </p>
+      <div id="benPlanesAlertas" style="display:none;margin-bottom:0.7rem;padding:0.65rem 0.8rem;border-radius:10px;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;font-size:0.84rem;"></div>
       <div class="table-wrap" style="max-height:520px;overflow:auto;">
         <table style="font-size:0.84rem;">
           <thead>
@@ -997,13 +1024,33 @@
               <th class="num">Insensib.</th>
               <th class="num">Pend.</th>
               <th class="num">%</th>
+              <th>Acciones</th>
             </tr>
           </thead>
           <tbody id="benPlanesBody">
-            <tr><td colspan="10" class="empty-state">Abre esta pestaña para cargar…</td></tr>
+            <tr><td colspan="11" class="empty-state">Abre esta pestaña para cargar…</td></tr>
           </tbody>
           <tfoot id="benPlanesFoot"></tfoot>
         </table>
+      </div>
+    </div>
+
+    <!-- Modal preview impresión plan de faena -->
+    <div id="benPlanPrintModal" class="ben-print-modal" style="display:none;" aria-hidden="true">
+      <div class="ben-print-dialog">
+        <div class="ben-print-toolbar no-print">
+          <strong id="benPlanPrintTitle">Plan</strong>
+          <label style="margin-left:auto;font-size:0.85rem;">Papel
+            <select id="benPlanPapel">
+              <option value="media_carta">Media carta</option>
+              <option value="carta">Carta</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="benPlanPrintCerrar()">Cerrar</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="benPlanImprimir()">🖨️ Imprimir</button>
+        </div>
+        <div id="benPlanPrintAlert" class="no-print" style="display:none;margin:0.5rem 0;padding:0.5rem 0.7rem;border-radius:8px;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;font-size:0.82rem;"></div>
+        <div id="benPlanPrintBody" class="ben-print-body"></div>
       </div>
     </div>
     <div id="benTabConfig" style="display:none;">
@@ -2145,15 +2192,24 @@ async function cargarBeneficioPlanes() {
   const fecha = benFecha();
   const tb = $('benPlanesBody');
   const tf = $('benPlanesFoot');
-  if (tb) tb.innerHTML = '<tr><td colspan="10" class="empty-state">Cargando…</td></tr>';
+  const al = $('benPlanesAlertas');
+  if (tb) tb.innerHTML = '<tr><td colspan="11" class="empty-state">Cargando…</td></tr>';
   if (tf) tf.innerHTML = '';
+  if (al) { al.style.display = 'none'; al.innerHTML = ''; }
   try {
     const j = await apiFetch(API(`/beneficio/planes?fecha_plan=${encodeURIComponent(fecha)}`));
     BEN.planes = j;
     const planes = j.planes || [];
     const t = j.totales || {};
+    const alertas = j.alertas_reimpresion || [];
+    if (al && alertas.length) {
+      al.style.display = 'block';
+      al.innerHTML = `<strong>Reimprimir:</strong> ${alertas.map(a =>
+        `Plan <code>${escHtml(a.id_plan)}</code> — ${escHtml(a.motivo || 'modificado')}`
+      ).join(' · ')}`;
+    }
     if (!planes.length) {
-      if (tb) tb.innerHTML = '<tr><td colspan="10" class="empty-state">Sin planes de faena en esa fecha.</td></tr>';
+      if (tb) tb.innerHTML = '<tr><td colspan="11" class="empty-state">Sin planes de faena en esa fecha.</td></tr>';
       return;
     }
     if (tb) {
@@ -2161,6 +2217,18 @@ async function cargarBeneficioPlanes() {
         const est = p.cerrado
           ? '<span style="color:#065f46;font-weight:700;">Cerrado</span>'
           : '<span style="color:#b45309;font-weight:700;">Abierto</span>';
+        const warn = p.alerta_reimpresion
+          ? `<div style="color:#9a3412;font-size:0.72rem;font-weight:700;margin-top:0.15rem;" title="${escHtml(p.alerta_reimpresion)}">⚠ Reimprimir</div>`
+          : '';
+        let acciones = '—';
+        if (p.cerrado) {
+          acciones = `<div style="display:flex;gap:0.3rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="benPlanVerFormato(${Number(p.id_plan)})">👁 Ver</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="benPlanVerFormato(${Number(p.id_plan)}, true)">🖨 Imprimir</button>
+          </div>${warn}`;
+        } else if (p.alerta_reimpresion) {
+          acciones = warn;
+        }
         return `<tr>
           <td style="font-family:monospace;font-weight:700;">${escHtml(p.id_plan)}</td>
           <td>${escHtml(p.hora_plan || '—')}</td>
@@ -2172,6 +2240,7 @@ async function cargarBeneficioPlanes() {
           <td class="num">${p.reses_insensibilizadas || 0}</td>
           <td class="num">${p.reses_pendientes || 0}</td>
           <td class="num">${p.progreso_pct || 0}%</td>
+          <td>${acciones}</td>
         </tr>`;
       }).join('');
     }
@@ -2184,12 +2253,147 @@ async function cargarBeneficioPlanes() {
         <td class="num">${t.reses_insensibilizadas || 0}</td>
         <td class="num">${t.reses_pendientes || 0}</td>
         <td class="num"></td>
+        <td></td>
       </tr>`;
     }
   } catch (e) {
-    if (tb) tb.innerHTML = `<tr><td colspan="10" class="empty-state" style="color:#991b1b;">${escHtml(e.message)}</td></tr>`;
+    if (tb) tb.innerHTML = `<tr><td colspan="11" class="empty-state" style="color:#991b1b;">${escHtml(e.message)}</td></tr>`;
   }
 }
+
+window._benPlanPrint = null;
+
+function benPlanPrintFilas(animales, modo) {
+  // modo: 'beneficio' | 'corrales'
+  return (animales || []).map(a => {
+    const ultima = modo === 'corrales'
+      ? escHtml(a.horas_en_corrales || '—')
+      : `${escHtml(a.fecha_beneficio || '—')}${a.hora_beneficio ? ` &nbsp; ${escHtml(a.hora_beneficio)}` : ''}`;
+    const cls = modo === 'beneficio' ? ' class="fecha-ben"' : '';
+    const emerg = !!a.es_emergencia;
+    const badge = emerg
+      ? `<span class="ben-badge-emerg" title="${escHtml(a.etiqueta_emergencia || 'Sacrificio de emergencia')}">EMERGENCIA</span>`
+      : '';
+    return `<tr class="${emerg ? 'emergencia' : ''}">
+      <td class="num">${a.n}</td>
+      <td style="font-family:monospace;">${escHtml(a.codigo_animal || '')}${badge}</td>
+      <td>${escHtml(a.cliente || '')}${emerg ? `<div style="font-size:0.7rem;color:#9a3412;font-weight:700;">Sacrificio de emergencia</div>` : ''}</td>
+      <td>${escHtml(a.sexo || '—')}</td>
+      <td>${escHtml(a.destino_media || 'CAVA')}</td>
+      <td${cls}>${ultima}</td>
+    </tr>`;
+  }).join('');
+}
+
+function benPlanRenderPreview(data) {
+  const body = $('benPlanPrintBody');
+  const title = $('benPlanPrintTitle');
+  const alertEl = $('benPlanPrintAlert');
+  if (title) title.textContent = `Plan ${data.id_plan} · ${data.fecha_plan || ''}${data.hora_plan ? ' · ' + data.hora_plan : ''}`;
+  if (alertEl) {
+    const msgs = [];
+    if (data.alerta_reimpresion) msgs.push(data.alerta_reimpresion);
+    const f = data.fuentes || {};
+    if (!f.fecha_beneficio && !f.fecha_llegada && !f.corral) {
+      msgs.push('No se detectó en SIRT la fecha/hora de beneficio ni ingreso a corrales; esas columnas pueden salir vacías hasta mapear el campo.');
+    }
+    if (msgs.length) {
+      alertEl.style.display = 'block';
+      alertEl.textContent = '⚠ ' + msgs.join(' · ');
+    } else {
+      alertEl.style.display = 'none';
+      alertEl.textContent = '';
+    }
+  }
+  const papel = ($('benPlanPapel') && $('benPlanPapel').value) || data.papel_default || 'media_carta';
+  if ($('benPlanPapel')) $('benPlanPapel').value = papel;
+  if (body) {
+    body.className = 'ben-print-body papel-' + papel;
+    const headBen = `<tr><th class="num">#</th><th>Id del animal</th><th>Cliente / Propietario</th><th>Sexo</th><th>Destino media canal</th><th>Fecha y hora para beneficio</th></tr>`;
+    const headCor = `<tr><th class="num">#</th><th>Id del animal</th><th>Cliente / Propietario</th><th>Sexo</th><th>Destino media canal</th><th>Horas en corrales</th></tr>`;
+    const nEmerg = Number(data.total_emergencia || 0);
+    const legend = nEmerg > 0
+      ? `<p class="ben-print-legend">⚠ ${nEmerg} res(es) de sacrificio de emergencia (fila naranja + etiqueta EMERGENCIA)</p>`
+      : '';
+    body.innerHTML = `
+      <section class="ben-print-sheet">
+        <h3><span>Hoja 1 · Hora para beneficio</span><span style="font-family:monospace;">${escHtml(data.id_plan)}</span></h3>
+        ${legend}
+        <table class="ben-print-table"><thead>${headBen}</thead><tbody>${benPlanPrintFilas(data.animales, 'beneficio')}</tbody></table>
+      </section>
+      <section class="ben-print-sheet">
+        <h3><span>Hoja 2 · Horas en corrales</span><span style="font-family:monospace;">${escHtml(data.id_plan)}</span></h3>
+        ${legend}
+        <table class="ben-print-table"><thead>${headCor}</thead><tbody>${benPlanPrintFilas(data.animales, 'corrales')}</tbody></table>
+      </section>`;
+  }
+}
+
+async function benPlanVerFormato(idPlan, autoPrint) {
+  try {
+    const j = await apiFetch(API(`/beneficio/planes/${encodeURIComponent(idPlan)}/impresion`));
+    window._benPlanPrint = j;
+    benPlanRenderPreview(j);
+    const modal = $('benPlanPrintModal');
+    if (modal) {
+      modal.style.display = 'flex';
+      modal.setAttribute('aria-hidden', 'false');
+    }
+    if (autoPrint) setTimeout(() => benPlanImprimir(), 250);
+  } catch (e) {
+    alertErr('No se pudo cargar el formato del plan: ' + e.message);
+  }
+}
+
+function benPlanPrintCerrar() {
+  const modal = $('benPlanPrintModal');
+  if (modal) {
+    modal.style.display = 'none';
+    modal.setAttribute('aria-hidden', 'true');
+  }
+}
+
+async function benPlanImprimir() {
+  const data = window._benPlanPrint;
+  if (!data) return;
+  const papel = ($('benPlanPapel') && $('benPlanPapel').value) || 'media_carta';
+  const body = $('benPlanPrintBody');
+  if (body) body.className = 'ben-print-body papel-' + papel;
+  let style = document.getElementById('benPlanPageStyle');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'benPlanPageStyle';
+    document.head.appendChild(style);
+  }
+  style.textContent = papel === 'carta'
+    ? '@page{size:letter landscape;margin:8mm;}'
+    : '@page{size:216mm 140mm;margin:6mm;}'; // media carta apaisada
+  try {
+    if (data.cerrado) {
+      const usuario = (window.ColbeefUsage && ColbeefUsage.usuario) || 'preview';
+      await fetch(API(`/beneficio/planes/${encodeURIComponent(data.id_plan)}/impresion`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          papel,
+          usuario,
+          fingerprint: data.fingerprint,
+        }),
+      });
+    }
+  } catch (e) {
+    console.warn('No se registró la impresión:', e);
+  }
+  window.print();
+  try { await cargarBeneficioPlanes(); } catch (_) {}
+}
+
+document.addEventListener('change', (ev) => {
+  if (ev.target && ev.target.id === 'benPlanPapel' && window._benPlanPrint) {
+    const body = $('benPlanPrintBody');
+    if (body) body.className = 'ben-print-body papel-' + ev.target.value;
+  }
+});
 
 async function cargarConfigBeneficioOpl() {
   const fecha = benFecha();

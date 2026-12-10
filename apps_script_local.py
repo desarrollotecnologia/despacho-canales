@@ -450,6 +450,34 @@ def getInventarioCavasSnapshot(snap_id):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# BENEFICIO — impresión de planes (huella / reimpresión)
+# ═══════════════════════════════════════════════════════════════════════════
+def saveBeneficioPlanImpresion(id_plan, fecha_plan, fingerprint, papel="media_carta", usuario=""):
+    row = db_gestor.upsert_beneficio_plan_impresion(
+        int(id_plan),
+        _as_str(fecha_plan),
+        _as_str(fingerprint),
+        papel=_as_str(papel) or "media_carta",
+        usuario=_as_str(usuario),
+    )
+    return {"success": True, **row}
+
+
+def getBeneficioPlanImpresion(id_plan):
+    row = db_gestor.get_beneficio_plan_impresion(int(id_plan))
+    if not row:
+        return {"success": False, "message": "Sin impresión registrada"}
+    return {"success": True, **row}
+
+
+def listBeneficioPlanImpresiones(fecha_plan):
+    return {
+        "success": True,
+        "items": db_gestor.list_beneficio_plan_impresiones(_as_str(fecha_plan)),
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # DISPATCH
 # ═══════════════════════════════════════════════════════════════════════════
 def dispatch(function_name, args):

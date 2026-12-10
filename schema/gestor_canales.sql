@@ -94,3 +94,14 @@ CREATE TABLE IF NOT EXISTS inventario_cavas_snapshot (
     payload LONGTEXT NOT NULL,
     INDEX idx_inv_cavas_snap_momento (momento)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Huella de impresión de planes de faena (para avisar reimpresión si cambian animales).
+CREATE TABLE IF NOT EXISTS beneficio_plan_impresion (
+    id_plan BIGINT NOT NULL PRIMARY KEY,
+    fecha_plan VARCHAR(16) NOT NULL,
+    fingerprint VARCHAR(128) NOT NULL,
+    papel VARCHAR(32) NOT NULL DEFAULT 'media_carta',
+    printed_at VARCHAR(32) NOT NULL,
+    usuario VARCHAR(128),
+    INDEX idx_ben_plan_imp_fecha (fecha_plan)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
