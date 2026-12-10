@@ -272,8 +272,9 @@
     .ben-print-modal{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.45);display:flex;align-items:flex-start;justify-content:center;padding:1.2rem;overflow:auto;}
     .ben-print-dialog{background:#fff;border-radius:14px;width:min(1100px,96vw);max-height:92vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.25);padding:1rem 1.1rem 1.4rem;}
     .ben-print-toolbar{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem;padding-bottom:.55rem;border-bottom:1px solid #e5e7eb;}
-    .ben-print-sheet{page-break-after:always;margin-bottom:1.4rem;}
-    .ben-print-sheet:last-child{page-break-after:auto;margin-bottom:0;}
+    .ben-print-hint{width:100%;font-size:0.78rem;color:#64748b;margin:0.15rem 0 0;}
+    .ben-print-sheet{page-break-after:always;break-after:page;margin-bottom:1.4rem;}
+    .ben-print-sheet:last-child{page-break-after:auto;break-after:auto;margin-bottom:0;}
     .ben-print-sheet h3{margin:0 0 .45rem;font-size:1rem;color:#0f172a;display:flex;justify-content:space-between;gap:1rem;align-items:baseline;}
     .ben-print-table{width:100%;border-collapse:collapse;font-size:0.78rem;}
     .ben-print-table th,.ben-print-table td{border:1px solid #334155;padding:0.22rem 0.35rem;text-align:left;vertical-align:middle;}
@@ -284,13 +285,36 @@
     .ben-print-table tr.emergencia td{border-color:#c2410c;}
     .ben-badge-emerg{display:inline-block;margin-left:0.35rem;padding:0.05rem 0.35rem;border-radius:4px;background:#c2410c;color:#fff;font-size:0.68rem;font-weight:800;letter-spacing:0.02em;vertical-align:middle;}
     .ben-print-legend{font-size:0.78rem;color:#9a3412;margin:0 0 0.45rem;font-weight:700;}
+    /* Preview on-screen: reflect chosen paper proportions */
+    .ben-print-body.papel-carta{max-width:100%;}
+    .ben-print-body.papel-media_carta{max-width:920px;margin:0 auto;}
+    .ben-print-body.papel-media_carta .ben-print-table{font-size:0.72rem;}
+    .ben-print-body.papel-media_carta .ben-print-table th,
+    .ben-print-body.papel-media_carta .ben-print-table td{padding:0.14rem 0.28rem;}
     @media print{
-      body *{visibility:hidden !important;}
-      #benPlanPrintModal,#benPlanPrintModal *{visibility:visible !important;}
-      #benPlanPrintModal{position:static !important;inset:auto !important;background:none !important;padding:0 !important;overflow:visible !important;display:block !important;}
-      .ben-print-dialog{box-shadow:none !important;border-radius:0 !important;width:100% !important;max-height:none !important;padding:0 !important;}
-      .no-print{display:none !important;}
+      /* display:none evita el hueco enorme que dejaba visibility:hidden */
+      body *{display:none !important;}
+      #benPlanPrintModal,#benPlanPrintModal *{display:revert !important;}
+      #benPlanPrintModal{
+        position:static !important;inset:auto !important;background:none !important;
+        padding:0 !important;margin:0 !important;overflow:visible !important;
+        display:block !important;width:100% !important;min-height:0 !important;
+      }
+      .ben-print-dialog{
+        box-shadow:none !important;border-radius:0 !important;width:100% !important;
+        max-height:none !important;max-width:none !important;padding:0 !important;margin:0 !important;
+        overflow:visible !important;
+      }
+      .ben-print-body{max-width:none !important;margin:0 !important;}
+      .ben-print-sheet{margin:0 0 0 0 !important;}
+      .ben-print-sheet h3{font-size:11pt !important;margin:0 0 4pt !important;}
+      .ben-print-table{font-size:9pt !important;}
+      .ben-print-body.papel-media_carta .ben-print-table{font-size:8pt !important;}
+      .ben-print-table th,.ben-print-table td{padding:1.5pt 3pt !important;}
+      .no-print,.ben-print-toolbar,.ben-print-hint,#benPlanPrintAlert{display:none !important;}
+      html,body{margin:0 !important;padding:0 !important;background:#fff !important;height:auto !important;}
     }
+    /* Default; JS sobrescribe según Papel */
     @page{size:letter landscape;margin:8mm;}
 
     /* TABS */
@@ -1041,13 +1065,18 @@
         <div class="ben-print-toolbar no-print">
           <strong id="benPlanPrintTitle">Plan</strong>
           <label style="margin-left:auto;font-size:0.85rem;">Papel
-            <select id="benPlanPapel">
-              <option value="media_carta">Media carta</option>
-              <option value="carta">Carta</option>
+            <select id="benPlanPapel" onchange="benPlanAplicarPapel()">
+              <option value="media_carta">Media carta (8.5×5.5 in apaisada)</option>
+              <option value="carta">Carta (Letter apaisada)</option>
             </select>
           </label>
           <button type="button" class="btn btn-secondary btn-sm" onclick="benPlanPrintCerrar()">Cerrar</button>
           <button type="button" class="btn btn-primary btn-sm" onclick="benPlanImprimir()">🖨️ Imprimir</button>
+          <p class="ben-print-hint" id="benPlanPrintHint">
+            Al imprimir: en Chrome abre <strong>Más ajustes</strong> → elige el mismo tamaño de papel
+            (Media carta / Letter) y orientación <strong>Horizontal</strong>. Desactiva
+            <strong>Encabezados y pies de página</strong> para quitar la fecha/URL.
+          </p>
         </div>
         <div id="benPlanPrintAlert" class="no-print" style="display:none;margin:0.5rem 0;padding:0.5rem 0.7rem;border-radius:8px;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;font-size:0.82rem;"></div>
         <div id="benPlanPrintBody" class="ben-print-body"></div>
@@ -2345,6 +2374,7 @@ async function benPlanVerFormato(idPlan, autoPrint) {
     const j = await apiFetch(API(`/beneficio/planes/${encodeURIComponent(idPlan)}/impresion`));
     window._benPlanPrint = j;
     benPlanRenderPreview(j);
+    benPlanAplicarPapel();
     const modal = $('benPlanPrintModal');
     if (modal) {
       modal.style.display = 'flex';
@@ -2364,9 +2394,16 @@ function benPlanPrintCerrar() {
   }
 }
 
-async function benPlanImprimir() {
-  const data = window._benPlanPrint;
-  if (!data) return;
+function benPlanPageCss(papel) {
+  // Carta = Letter landscape. Media carta = half-letter landscape (8.5in × 5.5in).
+  // Chrome no cambia solo la bandeja: el usuario debe elegir el mismo tamaño en Más ajustes.
+  if (papel === 'carta') {
+    return '@page{size:11in 8.5in;margin:8mm;} @page{size:letter landscape;margin:8mm;}';
+  }
+  return '@page{size:8.5in 5.5in;margin:5mm;}';
+}
+
+function benPlanAplicarPapel() {
   const papel = ($('benPlanPapel') && $('benPlanPapel').value) || 'media_carta';
   const body = $('benPlanPrintBody');
   if (body) body.className = 'ben-print-body papel-' + papel;
@@ -2376,9 +2413,20 @@ async function benPlanImprimir() {
     style.id = 'benPlanPageStyle';
     document.head.appendChild(style);
   }
-  style.textContent = papel === 'carta'
-    ? '@page{size:letter landscape;margin:8mm;}'
-    : '@page{size:216mm 140mm;margin:6mm;}'; // media carta apaisada
+  style.textContent = benPlanPageCss(papel);
+  const hint = $('benPlanPrintHint');
+  if (hint) {
+    hint.innerHTML = papel === 'carta'
+      ? 'Papel activo: <strong>Carta / Letter</strong> apaisada. En Chrome → Más ajustes → tamaño <strong>Letter</strong>, orientación <strong>Horizontal</strong>. Quita encabezados/pies.'
+      : 'Papel activo: <strong>Media carta</strong> (8.5×5.5 in) apaisada. En Chrome → Más ajustes → tamaño <strong>Half Letter</strong> o el de media carta de la impresora, orientación <strong>Horizontal</strong>. Quita encabezados/pies.';
+  }
+}
+
+async function benPlanImprimir() {
+  const data = window._benPlanPrint;
+  if (!data) return;
+  benPlanAplicarPapel();
+  const papel = ($('benPlanPapel') && $('benPlanPapel').value) || 'media_carta';
   try {
     if (data.cerrado) {
       const usuario = (window.ColbeefUsage && ColbeefUsage.usuario) || 'preview';
@@ -2395,16 +2443,10 @@ async function benPlanImprimir() {
   } catch (e) {
     console.warn('No se registró la impresión:', e);
   }
-  window.print();
+  // Pequeña espera para que el @page quede aplicado antes del diálogo
+  setTimeout(() => window.print(), 50);
   try { await cargarBeneficioPlanes(); } catch (_) {}
 }
-
-document.addEventListener('change', (ev) => {
-  if (ev.target && ev.target.id === 'benPlanPapel' && window._benPlanPrint) {
-    const body = $('benPlanPrintBody');
-    if (body) body.className = 'ben-print-body papel-' + ev.target.value;
-  }
-});
 
 async function cargarConfigBeneficioOpl() {
   const fecha = benFecha();
