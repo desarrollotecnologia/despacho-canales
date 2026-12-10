@@ -3885,6 +3885,7 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
     # Override explícito por env (si ya conocen el nombre del campo)
     env_benef = (os.getenv("BENEFICIO_COL_FECHA_BENEFICIO") or "").strip()
     env_llegada = (os.getenv("BENEFICIO_COL_FECHA_LLEGADA") or "").strip()
+    env_guia = (os.getenv("BENEFICIO_COL_GUIA") or "").strip()
     env_corral_table = (os.getenv("BENEFICIO_CORRAL_TABLA") or "").strip()
     env_corral_prod = (os.getenv("BENEFICIO_CORRAL_COL_PRODUCTO") or "").strip()
     env_corral_fecha = (os.getenv("BENEFICIO_CORRAL_COL_FECHA") or "").strip()
@@ -3990,6 +3991,22 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
     # Hora en producto (fecha_registro + hora_registro)
     col_hora_prod = _beneficio_pick_col(prod_cols, ["hora_registro", "hora_ingreso", "hora_llegada", "hora_pesaje"])
 
+    guia_candidates = [
+        "numero_informacion_ingreso",
+        "numero_guia",
+        "num_guia",
+        "nro_guia",
+        "guia",
+        "guia_movilizacion",
+        "numero_guia_ica",
+        "id_guia",
+    ]
+    col_guia = env_guia if _beneficio_ident_ok(env_guia) else _beneficio_pick_col(prod_cols, guia_candidates)
+    if not col_guia:
+        _probe_cols("producto", guia_candidates)
+        prod_cols = by_table.get("producto") or set()
+        col_guia = env_guia if _beneficio_ident_ok(env_guia) else _beneficio_pick_col(prod_cols, guia_candidates)
+
     # Si beneficio quedó marcado pfp_via, lo dejamos solo en fuentes y no como col de prod
     col_benef_prod = None if (col_benef or "").startswith("pfp_via:") else col_benef
     col_benef_pfp = (col_benef.split(":", 1)[1] if (col_benef or "").startswith("pfp_via:") else None)
@@ -4001,6 +4018,7 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
         "col_beneficio_pfp": col_benef_pfp,
         "col_llegada": col_llegada,
         "col_hora_prod": col_hora_prod,
+        "col_guia": col_guia,
         "corral_table": corral_table,
         "corral_prod_col": corral_prod_col,
         "corral_fecha_col": corral_fecha_col,
@@ -4086,6 +4104,11 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
     num_desde = int((prev[0].get("n_prev") if prev else 0) or 0) + 1
 
     sexo_sql = f"prod.{schema['col_sexo']}" if schema.get("col_sexo") else "NULL"
+    guia_sql = (
+        f"prod.{schema['col_guia']}"
+        if schema.get("col_guia") and _beneficio_ident_ok(schema.get("col_guia"))
+        else "NULL"
+    )
     if schema.get("col_beneficio"):
         benef_sql = f"prod.{schema['col_beneficio']}"
     elif schema.get("col_beneficio_pfp") and _beneficio_ident_ok(schema.get("col_beneficio_pfp")):
@@ -4156,6 +4179,7 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
             a.secuencia,
             COALESCE(NULLIF(TRIM(e.nombre), ''), '(sin propietario)') AS cliente,
             {sexo_sql} AS sexo,
+            {guia_sql} AS guia,
             {benef_sql} AS fecha_beneficio_raw,
             {llegada_sql} AS fecha_llegada_raw,
             {corral_select},
@@ -4296,9 +4320,15 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
             dest_mostrar = f"{dest} · EMERGENCIA"
         else:
             dest_mostrar = dest
+        guia_val = r.get("guia")
+        if guia_val is None or str(guia_val).strip() == "":
+            guia_txt = ""
+        else:
+            guia_txt = str(guia_val).strip()
         animales.append({
             "n": n,
             "codigo_animal": r.get("codigo_animal"),
+            "guia": guia_txt,
             "cliente": (r.get("cliente") or "").strip(),
             "sexo": sexo or "—",
             "destino_media": dest_mostrar,
@@ -4339,6 +4369,7 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         "impreso_en": prev.get("printed_at") if prev.get("success") else None,
         "fuentes": {
             "sexo": schema.get("col_sexo"),
+            "guia": schema.get("col_guia"),
             "fecha_beneficio": schema.get("col_beneficio") or schema.get("col_beneficio_pfp"),
             "fecha_llegada": schema.get("col_llegada"),
             "corral": (

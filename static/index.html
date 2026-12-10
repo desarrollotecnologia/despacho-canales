@@ -2293,7 +2293,7 @@ async function cargarBeneficioPlanes() {
 window._benPlanPrint = null;
 
 function benPlanPrintFilas(animales, modo) {
-  // modo: 'beneficio' | 'corrales'
+  // modo: 'beneficio' | 'corrales'  (Guía solo en hoja 1 / beneficio)
   return (animales || []).map(a => {
     const ultima = modo === 'corrales'
       ? escHtml(a.horas_en_corrales || '—')
@@ -2303,9 +2303,13 @@ function benPlanPrintFilas(animales, modo) {
     const badge = emerg
       ? `<span class="ben-badge-emerg" title="${escHtml(a.etiqueta_emergencia || 'Sacrificio de emergencia')}">EMERGENCIA</span>`
       : '';
+    const colGuia = modo === 'beneficio'
+      ? `<td style="font-family:monospace;">${escHtml(a.guia || '—')}</td>`
+      : '';
     return `<tr class="${emerg ? 'emergencia' : ''}">
       <td class="num">${a.n}</td>
       <td style="font-family:monospace;">${escHtml(a.codigo_animal || '')}${badge}</td>
+      ${colGuia}
       <td>${escHtml(a.cliente || '')}${emerg ? `<div style="font-size:0.7rem;color:#9a3412;font-weight:700;">Sacrificio de emergencia</div>` : ''}</td>
       <td>${escHtml(a.sexo || '—')}</td>
       <td>${escHtml(a.destino_media || 'CAVA')}</td>
@@ -2349,7 +2353,7 @@ function benPlanRenderPreview(data) {
   if ($('benPlanPapel')) $('benPlanPapel').value = papel;
   if (body) {
     body.className = 'ben-print-body papel-' + papel;
-    const headBen = `<tr><th class="num">#</th><th>Id del animal</th><th>Cliente / Propietario</th><th>Sexo</th><th>Destino media canal</th><th>Fecha y hora para beneficio</th></tr>`;
+    const headBen = `<tr><th class="num">#</th><th>Id del animal</th><th>Guía</th><th>Cliente / Propietario</th><th>Sexo</th><th>Destino media canal</th><th>Fecha y hora para beneficio</th></tr>`;
     const headCor = `<tr><th class="num">#</th><th>Id del animal</th><th>Cliente / Propietario</th><th>Sexo</th><th>Destino media canal</th><th>Horas en corrales</th></tr>`;
     const nEmerg = Number(data.total_emergencia || 0);
     const legend = nEmerg > 0
