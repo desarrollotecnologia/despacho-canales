@@ -3739,7 +3739,7 @@ def get_beneficio_planes(fecha_plan: Optional[str] = None):
 
 
 _BEN_PLAN_SCHEMA_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
-_BEN_PLAN_SCHEMA_TTL = 600
+_BEN_PLAN_SCHEMA_TTL = 120
 
 
 def _beneficio_fingerprint(codigos: List[str]) -> str:
@@ -3815,10 +3815,29 @@ def _beneficio_pick_col(cols: set, candidates: List[str]) -> Optional[str]:
     return None
 
 
+def _beneficio_sample_table_cols(table: str) -> set:
+    """Columnas reales vía SELECT * (information_schema suele estar bloqueado al rol acceso)."""
+    if not _beneficio_ident_ok(table):
+        return set()
+    rows = safe_query(
+        f"SELECT * FROM trazabilidad_proceso.{table} LIMIT 1",
+        None,
+        f"beneficio.sample_cols.{table}",
+    )
+    if not rows:
+        # Sin filas: intenta LIMIT 0 no trae keys en psycopg RealDict; probar con WHERE false
+        # y fallback vacío.
+        return set()
+    return {str(k) for k in (rows[0] or {}).keys()}
+
+
 def _beneficio_plan_schema() -> Dict[str, Any]:
     now = time.time()
     if _BEN_PLAN_SCHEMA_CACHE["data"] and (now - float(_BEN_PLAN_SCHEMA_CACHE["ts"] or 0)) < _BEN_PLAN_SCHEMA_TTL:
         return _BEN_PLAN_SCHEMA_CACHE["data"]
+
+    by_table: Dict[str, set] = {}
+    # 1) Catálogo (si el rol lo permite)
     rows = safe_query(
         """
         SELECT table_name, column_name
@@ -3838,64 +3857,143 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
         None,
         "beneficio.plan_schema",
     )
-    by_table: Dict[str, set] = {}
     for r in rows or []:
         t = str(r.get("table_name") or "")
         c = str(r.get("column_name") or "")
         if not t or not c:
             continue
         by_table.setdefault(t, set()).add(c)
-    prod_cols = by_table.get("producto") or set()
-    col_sexo = _beneficio_pick_col(prod_cols, ["sexo"])
-    col_benef = _beneficio_pick_col(
-        prod_cols,
-        [
-            "fecha_hora_beneficio",
-            "fecha_beneficio",
-            "hora_beneficio",
-            "fecha_para_beneficio",
-            "fecha_minima_beneficio",
-            "fecha_aptitud_beneficio",
-        ],
-    )
-    col_llegada = _beneficio_pick_col(
-        prod_cols,
-        [
-            "fecha_llegada",
-            "fecha_llegada_planta",
-            "fecha_ingreso_planta",
-            "fecha_ingreso_corral",
-            "fecha_ingreso",
-            "fecha_pesaje",
-            "fecha_registro",
-        ],
-    )
-    corral_table = None
-    corral_prod_col = None
-    corral_fecha_col = None
-    for tname, cols in by_table.items():
-        if "corral" not in tname.lower():
+
+    # 2) Fallback: muestrear tablas conocidas (rol acceso sí puede SELECT)
+    for tname in (
+        "producto",
+        "plan_faena_producto",
+        "parte_producto",
+        "producto_corral",
+        "corral_producto",
+        "animal_corral",
+        "ingreso_corral",
+        "ingreso_animal",
+        "lote_ingreso",
+    ):
+        if tname in by_table and by_table[tname]:
             continue
-        prod_c = _beneficio_pick_col(cols, ["id_producto", "producto_id", "codigo_producto"])
-        fecha_c = _beneficio_pick_col(
-            cols,
-            ["fecha_ingreso", "fecha_llegada", "fecha_registro", "fecha_entrada", "created_at"],
-        )
-        if prod_c and fecha_c and _beneficio_ident_ok(tname):
-            corral_table = tname
-            corral_prod_col = prod_c
-            corral_fecha_col = fecha_c
-            break
+        sampled = _beneficio_sample_table_cols(tname)
+        if sampled:
+            by_table[tname] = sampled
+
+    # Override explícito por env (si ya conocen el nombre del campo)
+    env_benef = (os.getenv("BENEFICIO_COL_FECHA_BENEFICIO") or "").strip()
+    env_llegada = (os.getenv("BENEFICIO_COL_FECHA_LLEGADA") or "").strip()
+    env_corral_table = (os.getenv("BENEFICIO_CORRAL_TABLA") or "").strip()
+    env_corral_prod = (os.getenv("BENEFICIO_CORRAL_COL_PRODUCTO") or "").strip()
+    env_corral_fecha = (os.getenv("BENEFICIO_CORRAL_COL_FECHA") or "").strip()
+
+    prod_cols = by_table.get("producto") or set()
+    pfp_cols = by_table.get("plan_faena_producto") or set()
+
+    benef_candidates = [
+        "fecha_hora_beneficio",
+        "fecha_beneficio",
+        "hora_beneficio",
+        "fecha_para_beneficio",
+        "fecha_minima_beneficio",
+        "fecha_aptitud_beneficio",
+        "fecha_hora_para_beneficio",
+        "fecha_sacrificio",
+        "hora_sacrificio",
+        "fecha_faena",
+        "fecha_hora_faena",
+        "disponible_beneficio",
+        "fecha_disponible",
+    ]
+    llegada_candidates = [
+        "fecha_llegada",
+        "fecha_llegada_planta",
+        "fecha_ingreso_planta",
+        "fecha_ingreso_corral",
+        "fecha_ingreso",
+        "fecha_pesaje",
+        "fecha_hora_pesaje",
+        "fecha_bascula",
+        "fecha_hora_bascula",
+        "fecha_desembarque",
+        "fecha_registro",
+        "fecha_creacion",
+        "created_at",
+    ]
+
+    # 3) Probar columnas candidatas con SELECT (más fiable que information_schema)
+    def _probe_cols(table: str, candidates: List[str]) -> List[str]:
+        found = []
+        if not _beneficio_ident_ok(table):
+            return found
+        for cand in candidates:
+            if not _beneficio_ident_ok(cand):
+                continue
+            try:
+                query(f"SELECT {cand} FROM trazabilidad_proceso.{table} LIMIT 1")
+                found.append(cand)
+                by_table.setdefault(table, set()).add(cand)
+            except Exception:
+                continue
+        return found
+
+    if not prod_cols:
+        _probe_cols("producto", ["sexo", "id"] + benef_candidates + llegada_candidates)
+        prod_cols = by_table.get("producto") or set()
+    else:
+        # Asegura candidatas aunque el sample haya venido incompleto
+        for c in _probe_cols("producto", benef_candidates + llegada_candidates):
+            prod_cols.add(c)
+
+    if not pfp_cols:
+        _probe_cols("plan_faena_producto", ["id_producto", "secuencia", "fecha_fin_vigencia"] + benef_candidates)
+        pfp_cols = by_table.get("plan_faena_producto") or set()
+
+    col_sexo = _beneficio_pick_col(prod_cols, ["sexo"]) or "sexo"
+    col_benef = env_benef if _beneficio_ident_ok(env_benef) else _beneficio_pick_col(prod_cols, benef_candidates)
+    if not col_benef:
+        hit = _beneficio_pick_col(pfp_cols, benef_candidates)
+        if hit:
+            col_benef = f"pfp_via:{hit}"
+    col_llegada = (
+        env_llegada if _beneficio_ident_ok(env_llegada) else _beneficio_pick_col(prod_cols, llegada_candidates)
+    )
+
+    corral_table = env_corral_table if _beneficio_ident_ok(env_corral_table) else None
+    corral_prod_col = env_corral_prod if _beneficio_ident_ok(env_corral_prod) else None
+    corral_fecha_col = env_corral_fecha if _beneficio_ident_ok(env_corral_fecha) else None
+    if not corral_table:
+        for tname, cols in by_table.items():
+            if "corral" not in tname.lower() and "ingreso" not in tname.lower():
+                continue
+            prod_c = _beneficio_pick_col(cols, ["id_producto", "producto_id", "codigo_producto"])
+            fecha_c = _beneficio_pick_col(
+                cols,
+                ["fecha_ingreso", "fecha_llegada", "fecha_registro", "fecha_entrada", "fecha_pesaje", "created_at"],
+            )
+            if prod_c and fecha_c and _beneficio_ident_ok(tname):
+                corral_table = tname
+                corral_prod_col = prod_c
+                corral_fecha_col = fecha_c
+                break
+
+    # Si beneficio quedó marcado pfp_via, lo dejamos solo en fuentes y no como col de prod
+    col_benef_prod = None if (col_benef or "").startswith("pfp_via:") else col_benef
+    col_benef_pfp = (col_benef.split(":", 1)[1] if (col_benef or "").startswith("pfp_via:") else None)
+
     data = {
         "by_table": {k: sorted(v) for k, v in by_table.items()},
-        # sexo existe en producto (ya se usa en planilla); si el catálogo no respondió, igual se usa.
         "col_sexo": col_sexo or "sexo",
-        "col_beneficio": col_benef,
+        "col_beneficio": col_benef_prod,
+        "col_beneficio_pfp": col_benef_pfp,
         "col_llegada": col_llegada,
         "corral_table": corral_table,
         "corral_prod_col": corral_prod_col,
         "corral_fecha_col": corral_fecha_col,
         "descanso_horas": float(os.getenv("BENEFICIO_DESCANSO_HORAS", "0") or 0),
+        "producto_cols_sample": sorted(prod_cols),
     }
     _BEN_PLAN_SCHEMA_CACHE["ts"] = now
     _BEN_PLAN_SCHEMA_CACHE["data"] = data
@@ -3957,8 +4055,39 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
     plan = meta[0]
     fecha_plan = str(plan.get("fecha_plan") or "")[:10]
 
+    # Numeración continua del día: plan 1 → 1..N, plan 2 continúa, etc.
+    prev = safe_query(
+        """
+        SELECT COUNT(DISTINCT pfp.id_producto)::int AS n_prev
+        FROM trazabilidad_proceso.plan_faena pf
+        JOIN trazabilidad_proceso.plan_faena_producto pfp
+          ON pfp.id_plan_faena = pf.id
+        WHERE pf.fecha_plan = %s
+          AND pf.id < %s
+          AND pfp.fecha_fin_vigencia IS NOT NULL
+          AND pfp.fecha_fin_vigencia = pf.fecha_plan
+        """,
+        (fecha_plan, int(id_plan)),
+        "beneficio.plan_num_offset",
+    )
+    num_desde = int((prev[0].get("n_prev") if prev else 0) or 0) + 1
+
     sexo_sql = f"prod.{schema['col_sexo']}" if schema.get("col_sexo") else "NULL"
-    benef_sql = f"prod.{schema['col_beneficio']}" if schema.get("col_beneficio") else "NULL"
+    if schema.get("col_beneficio"):
+        benef_sql = f"prod.{schema['col_beneficio']}"
+    elif schema.get("col_beneficio_pfp") and _beneficio_ident_ok(schema.get("col_beneficio_pfp")):
+        # Campo en plan_faena_producto: tomar el valor del vínculo vigente
+        benef_sql = f"""(
+            SELECT pfp2.{schema['col_beneficio_pfp']}
+            FROM trazabilidad_proceso.plan_faena_producto pfp2
+            WHERE pfp2.id_plan_faena = %s
+              AND pfp2.id_producto::text = a.id_producto::text
+              AND pfp2.fecha_fin_vigencia IS NOT NULL
+            ORDER BY pfp2.secuencia NULLS LAST
+            LIMIT 1
+        )"""
+    else:
+        benef_sql = "NULL"
     llegada_sql = f"prod.{schema['col_llegada']}" if schema.get("col_llegada") else "NULL"
 
     corral_join = ""
@@ -4000,11 +4129,27 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
             {corral_select},
             COALESCE(
                 (
+                    SELECT NULLIF(TRIM(de.nombre), '')
+                    FROM trazabilidad_proceso.parte_producto pp
+                    JOIN trazabilidad_proceso.parte_producto_empresa ppe
+                      ON ppe.id_parte_producto = pp.id
+                     AND ppe.id_producto::text = pp.id_producto::text
+                    JOIN trazabilidad_proceso.parte_producto_empresa_local ppel
+                      ON ppel.id_parte_producto_empresa = ppe.id
+                    JOIN organizaciones.sucursal s ON s.id = ppel.id_local
+                    LEFT JOIN trazabilidad_proceso.destino de ON de.id = s.id_destino
+                    WHERE pp.id_producto::text = a.id_producto::text
+                      AND pp.id_tipo_parte_producto IN (4, 5)
+                      AND UPPER(COALESCE(de.nombre, s.nombre, '')) LIKE '%%CAVA%%'
+                    ORDER BY pp.id
+                    LIMIT 1
+                ),
+                (
                     SELECT NULLIF(TRIM(pp.con_destino), '')
                     FROM trazabilidad_proceso.parte_producto pp
                     WHERE pp.id_producto::text = a.id_producto::text
                       AND pp.id_tipo_parte_producto IN (4, 5)
-                      AND NULLIF(TRIM(pp.con_destino), '') IS NOT NULL
+                      AND UPPER(COALESCE(pp.con_destino, '')) LIKE '%%CAVA%%'
                     ORDER BY pp.id
                     LIMIT 1
                 ),
@@ -4050,19 +4195,22 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         {corral_join}
         ORDER BY a.secuencia NULLS LAST, a.id_producto
         """,
-        (
-            int(id_plan),
-            _beneficio_emergencia_like(),
-            _beneficio_emergencia_like(),
-            _beneficio_emergencia_like(),
-            _beneficio_emergencia_like(),
+        tuple(
+            ([int(id_plan), int(id_plan)] if schema.get("col_beneficio_pfp") and not schema.get("col_beneficio") else [int(id_plan)])
+            + [
+                _beneficio_emergencia_like(),
+                _beneficio_emergencia_like(),
+                _beneficio_emergencia_like(),
+                _beneficio_emergencia_like(),
+            ]
         ),
         "beneficio.plan_impresion",
     )
 
     descanso_h = float(schema.get("descanso_horas") or 0)
     animales = []
-    for i, r in enumerate(rows or [], 1):
+    for i, r in enumerate(rows or []):
+        n = num_desde + i
         llegada = r.get("fecha_corral") or r.get("fecha_llegada_raw")
         benef_raw = r.get("fecha_beneficio_raw")
         if benef_raw is None and llegada is not None and descanso_h > 0:
@@ -4110,7 +4258,7 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         else:
             dest_mostrar = dest
         animales.append({
-            "n": i,
+            "n": n,
             "codigo_animal": r.get("codigo_animal"),
             "cliente": (r.get("cliente") or "").strip(),
             "sexo": sexo or "—",
@@ -4152,7 +4300,7 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         "impreso_en": prev.get("printed_at") if prev.get("success") else None,
         "fuentes": {
             "sexo": schema.get("col_sexo"),
-            "fecha_beneficio": schema.get("col_beneficio"),
+            "fecha_beneficio": schema.get("col_beneficio") or schema.get("col_beneficio_pfp"),
             "fecha_llegada": schema.get("col_llegada"),
             "corral": (
                 f"{schema.get('corral_table')}.{schema.get('corral_fecha_col')}"
@@ -4160,8 +4308,11 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
                 else None
             ),
             "descanso_horas": schema.get("descanso_horas"),
+            "producto_cols": (schema.get("producto_cols_sample") or [])[:80],
         },
         "total": len(animales),
+        "num_desde": num_desde if animales else None,
+        "num_hasta": (num_desde + len(animales) - 1) if animales else None,
         "total_emergencia": sum(1 for a in animales if a.get("es_emergencia")),
         "animales": animales,
         "papel_default": (db_gestor.get_setting("beneficio_plan_papel") or "media_carta"),
@@ -4169,18 +4320,24 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
 
 
 @app.get("/api/beneficio/planes/schema")
-def get_beneficio_planes_schema():
+def get_beneficio_planes_schema(refresh: Optional[str] = None):
     """Diagnóstico: columnas SIRT detectadas para impresión de planes."""
+    if es_refresh(refresh):
+        _BEN_PLAN_SCHEMA_CACHE["ts"] = 0.0
+        _BEN_PLAN_SCHEMA_CACHE["data"] = None
     return {"success": True, **_beneficio_plan_schema()}
 
 
 @app.get("/api/beneficio/planes/{id_plan}/impresion")
-def get_beneficio_plan_impresion(id_plan: int):
+def get_beneficio_plan_impresion(id_plan: int, refresh: Optional[str] = None):
     """
     Datos para las 2 hojas de impresión de un plan:
     1) fecha/hora para beneficio
     2) horas en corrales
     """
+    if es_refresh(refresh):
+        _BEN_PLAN_SCHEMA_CACHE["ts"] = 0.0
+        _BEN_PLAN_SCHEMA_CACHE["data"] = None
     return _beneficio_plan_impresion_data(int(id_plan))
 
 

@@ -2289,13 +2289,24 @@ function benPlanRenderPreview(data) {
   const body = $('benPlanPrintBody');
   const title = $('benPlanPrintTitle');
   const alertEl = $('benPlanPrintAlert');
-  if (title) title.textContent = `Plan ${data.id_plan} · ${data.fecha_plan || ''}${data.hora_plan ? ' · ' + data.hora_plan : ''}`;
+  if (title) {
+    const rango = (data.num_desde && data.num_hasta)
+      ? ` · #${data.num_desde}–${data.num_hasta}`
+      : '';
+    title.textContent = `Plan ${data.id_plan} · ${data.fecha_plan || ''}${data.hora_plan ? ' · ' + data.hora_plan : ''}${rango}`;
+  }
   if (alertEl) {
     const msgs = [];
     if (data.alerta_reimpresion) msgs.push(data.alerta_reimpresion);
     const f = data.fuentes || {};
-    if (!f.fecha_beneficio && !f.fecha_llegada && !f.corral) {
-      msgs.push('No se detectó en SIRT la fecha/hora de beneficio ni ingreso a corrales; esas columnas pueden salir vacías hasta mapear el campo.');
+    const sinBenef = !(data.animales || []).some(a => a.fecha_beneficio || a.hora_beneficio);
+    const sinCorrales = !(data.animales || []).some(a => a.horas_en_corrales);
+    if (sinBenef && sinCorrales && !f.fecha_beneficio && !f.fecha_llegada && !f.corral) {
+      msgs.push('SIRT no entregó fecha/hora de beneficio ni ingreso a corrales. Si conoces el nombre del campo, configúralo en BENEFICIO_COL_FECHA_BENEFICIO / BENEFICIO_COL_FECHA_LLEGADA.');
+    } else if (sinBenef) {
+      msgs.push('Sin fecha/hora para beneficio en este plan (campo no mapeado o vacío en SIRT).');
+    } else if (sinCorrales) {
+      msgs.push('Sin horas en corrales (no se halló fecha de ingreso/pesaje).');
     }
     if (msgs.length) {
       alertEl.style.display = 'block';
