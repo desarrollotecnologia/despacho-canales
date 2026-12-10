@@ -1071,11 +1071,10 @@
             </select>
           </label>
           <button type="button" class="btn btn-secondary btn-sm" onclick="benPlanPrintCerrar()">Cerrar</button>
-          <button type="button" class="btn btn-primary btn-sm" onclick="benPlanImprimir()">🖨️ Imprimir</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="benPlanDescargar()">⬇ Descargar Excel</button>
           <p class="ben-print-hint" id="benPlanPrintHint">
-            Al imprimir: en Chrome abre <strong>Más ajustes</strong> → elige el mismo tamaño de papel
-            (Media carta / Letter) y orientación <strong>Horizontal</strong>. Desactiva
-            <strong>Encabezados y pies de página</strong> para quitar la fecha/URL.
+            Descarga el Excel (2 hojas). Ábrelo e imprime desde Excel con la impresora por defecto:
+            orientación <strong>Horizontal</strong> y el tamaño de papel elegido abajo.
           </p>
         </div>
         <div id="benPlanPrintAlert" class="no-print" style="display:none;margin:0.5rem 0;padding:0.5rem 0.7rem;border-radius:8px;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;font-size:0.82rem;"></div>
@@ -2253,7 +2252,7 @@ async function cargarBeneficioPlanes() {
         if (p.cerrado) {
           acciones = `<div style="display:flex;gap:0.3rem;flex-wrap:wrap;">
             <button type="button" class="btn btn-secondary btn-sm" onclick="benPlanVerFormato(${Number(p.id_plan)})">👁 Ver</button>
-            <button type="button" class="btn btn-primary btn-sm" onclick="benPlanVerFormato(${Number(p.id_plan)}, true)">🖨 Imprimir</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="benPlanDescargarDirecto(${Number(p.id_plan)})">⬇ Descargar</button>
           </div>${warn}`;
         } else if (p.alerta_reimpresion) {
           acciones = warn;
@@ -2373,7 +2372,7 @@ function benPlanRenderPreview(data) {
   }
 }
 
-async function benPlanVerFormato(idPlan, autoPrint) {
+async function benPlanVerFormato(idPlan) {
   try {
     const j = await apiFetch(API(`/beneficio/planes/${encodeURIComponent(idPlan)}/impresion`));
     window._benPlanPrint = j;
@@ -2384,7 +2383,6 @@ async function benPlanVerFormato(idPlan, autoPrint) {
       modal.style.display = 'flex';
       modal.setAttribute('aria-hidden', 'false');
     }
-    if (autoPrint) setTimeout(() => benPlanImprimir(), 250);
   } catch (e) {
     alertErr('No se pudo cargar el formato del plan: ' + e.message);
   }
@@ -2399,8 +2397,6 @@ function benPlanPrintCerrar() {
 }
 
 function benPlanPageCss(papel) {
-  // Carta = Letter landscape. Media carta = half-letter landscape (8.5in × 5.5in).
-  // Chrome no cambia solo la bandeja: el usuario debe elegir el mismo tamaño en Más ajustes.
   if (papel === 'carta') {
     return '@page{size:11in 8.5in;margin:8mm;} @page{size:letter landscape;margin:8mm;}';
   }
@@ -2421,35 +2417,48 @@ function benPlanAplicarPapel() {
   const hint = $('benPlanPrintHint');
   if (hint) {
     hint.innerHTML = papel === 'carta'
-      ? 'Papel activo: <strong>Carta / Letter</strong> apaisada. En Chrome → Más ajustes → tamaño <strong>Letter</strong>, orientación <strong>Horizontal</strong>. Quita encabezados/pies.'
-      : 'Papel activo: <strong>Media carta</strong> (8.5×5.5 in) apaisada. En Chrome → Más ajustes → tamaño <strong>Half Letter</strong> o el de media carta de la impresora, orientación <strong>Horizontal</strong>. Quita encabezados/pies.';
+      ? 'Descarga Excel con papel <strong>Carta / Letter</strong> apaisada. Ábrelo e imprime desde Excel (tamaño Letter, Horizontal).'
+      : 'Descarga Excel con papel <strong>Media carta</strong> (Statement / 5.5×8.5) apaisada. Ábrelo e imprime desde Excel en Horizontal.';
   }
 }
 
-async function benPlanImprimir() {
+function benPlanExcelUrl(idPlan, papel) {
+  const usuario = (window.ColbeefUsage && ColbeefUsage.usuario) || 'preview';
+  const p = papel || (($('benPlanPapel') && $('benPlanPapel').value) || 'media_carta');
+  return API(
+    `/beneficio/planes/${encodeURIComponent(idPlan)}/excel` +
+    `?papel=${encodeURIComponent(p)}&usuario=${encodeURIComponent(usuario)}&registrar=1`
+  );
+}
+
+async function benPlanDescargar() {
   const data = window._benPlanPrint;
-  if (!data) return;
+  if (!data || !data.id_plan) {
+    alertWarn('Abre primero el preview del plan (Ver).');
+    return;
+  }
   benPlanAplicarPapel();
   const papel = ($('benPlanPapel') && $('benPlanPapel').value) || 'media_carta';
-  try {
-    if (data.cerrado) {
-      const usuario = (window.ColbeefUsage && ColbeefUsage.usuario) || 'preview';
-      await fetch(API(`/beneficio/planes/${encodeURIComponent(data.id_plan)}/impresion`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          papel,
-          usuario,
-          fingerprint: data.fingerprint,
-        }),
-      });
-    }
-  } catch (e) {
-    console.warn('No se registró la impresión:', e);
-  }
-  // Pequeña espera para que el @page quede aplicado antes del diálogo
-  setTimeout(() => window.print(), 50);
-  try { await cargarBeneficioPlanes(); } catch (_) {}
+  if (window.ColbeefUsage) ColbeefUsage.track('excel_download', 'beneficio_plan', 'Plan ' + data.id_plan);
+  const a = document.createElement('a');
+  a.href = benPlanExcelUrl(data.id_plan, papel);
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { cargarBeneficioPlanes(); } catch (_) {} }, 800);
+}
+
+function benPlanDescargarDirecto(idPlan) {
+  const papel = ($('benPlanPapel') && $('benPlanPapel').value) || 'media_carta';
+  if (window.ColbeefUsage) ColbeefUsage.track('excel_download', 'beneficio_plan', 'Plan ' + idPlan);
+  const a = document.createElement('a');
+  a.href = benPlanExcelUrl(idPlan, papel);
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { cargarBeneficioPlanes(); } catch (_) {} }, 800);
 }
 
 async function cargarConfigBeneficioOpl() {

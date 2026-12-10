@@ -4413,6 +4413,165 @@ def get_beneficio_plan_impresion(id_plan: int, refresh: Optional[str] = None):
     return _beneficio_plan_impresion_data(int(id_plan))
 
 
+def _beneficio_excel_page_setup(ws, papel: str) -> None:
+    """Carta = Letter landscape; media carta ≈ Statement (5.5×8.5) landscape."""
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.page_margins.left = 0.25
+    ws.page_margins.right = 0.25
+    ws.page_margins.top = 0.3
+    ws.page_margins.bottom = 0.3
+    try:
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+    except Exception:
+        pass
+    # openpyxl: LETTER=1, STATEMENT=6 (5.5 x 8.5 in)
+    if papel == "carta":
+        ws.page_setup.paperSize = getattr(ws, "PAPERSIZE_LETTER", 1)
+    else:
+        ws.page_setup.paperSize = getattr(ws, "PAPERSIZE_STATEMENT", 6)
+
+
+def construir_excel_beneficio_plan(data: dict, papel: str = "media_carta") -> BytesIO:
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    except ImportError:
+        raise HTTPException(
+            status_code=500,
+            detail="Falta openpyxl. En el servidor ejecuta: pip install openpyxl",
+        )
+
+    papel = (papel or "media_carta").strip().lower()
+    if papel not in ("carta", "media_carta"):
+        papel = "media_carta"
+
+    wb = Workbook()
+    thin = Border(
+        left=Side(style="thin", color="334155"),
+        right=Side(style="thin", color="334155"),
+        top=Side(style="thin", color="334155"),
+        bottom=Side(style="thin", color="334155"),
+    )
+    head_fill = PatternFill("solid", fgColor="1D4ED8")
+    head_font = Font(color="FFFFFF", bold=True, size=10)
+    emerg_fill = PatternFill("solid", fgColor="FFEDD5")
+    fecha_fill = PatternFill("solid", fgColor="DCFCE7")
+    body_font = Font(size=9)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+    animales = data.get("animales") or []
+    id_plan = data.get("id_plan")
+    fecha_plan = data.get("fecha_plan") or ""
+    rango = ""
+    if data.get("num_desde") and data.get("num_hasta"):
+        rango = f"  ·  #{data['num_desde']}–{data['num_hasta']}"
+
+    # —— Hoja 1: hora para beneficio (+ guía)
+    ws1 = wb.active
+    ws1.title = "Hora beneficio"
+    ws1["A1"] = f"Hoja 1 · Hora para beneficio  ·  Plan {id_plan}  ·  {fecha_plan}{rango}"
+    ws1["A1"].font = Font(bold=True, size=12)
+    headers1 = [
+        "#",
+        "Id del animal",
+        "Guía",
+        "Cliente / Propietario",
+        "Sexo",
+        "Destino media canal",
+        "Fecha y hora para beneficio",
+    ]
+    for col, h in enumerate(headers1, 1):
+        cell = ws1.cell(3, col, h)
+        cell.fill = head_fill
+        cell.font = head_font
+        cell.alignment = center
+        cell.border = thin
+    for i, a in enumerate(animales, 4):
+        fecha_hora = " ".join(
+            x for x in [(a.get("fecha_beneficio") or ""), (a.get("hora_beneficio") or "")] if x
+        ).strip() or "—"
+        vals = [
+            a.get("n"),
+            a.get("codigo_animal") or "",
+            a.get("guia") or "",
+            a.get("cliente") or "",
+            a.get("sexo") or "—",
+            a.get("destino_media") or "CAVA",
+            fecha_hora,
+        ]
+        emerg = bool(a.get("es_emergencia"))
+        for col, val in enumerate(vals, 1):
+            cell = ws1.cell(i, col, val)
+            cell.font = body_font
+            cell.border = thin
+            cell.alignment = center if col in (1, 5) else left
+            if emerg:
+                cell.fill = emerg_fill
+            elif col == 7:
+                cell.fill = fecha_fill
+            if emerg and col == 4 and a.get("etiqueta_emergencia"):
+                cell.value = f"{vals[3]}\n{a.get('etiqueta_emergencia')}"
+    widths1 = [5, 14, 18, 36, 10, 18, 26]
+    for idx, w in enumerate(widths1, 1):
+        ws1.column_dimensions[chr(64 + idx)].width = w
+    ws1.freeze_panes = "A4"
+    ws1.print_title_rows = "1:3"
+    _beneficio_excel_page_setup(ws1, papel)
+
+    # —— Hoja 2: horas en corrales
+    ws2 = wb.create_sheet("Horas corrales")
+    ws2["A1"] = f"Hoja 2 · Horas en corrales  ·  Plan {id_plan}  ·  {fecha_plan}{rango}"
+    ws2["A1"].font = Font(bold=True, size=12)
+    headers2 = [
+        "#",
+        "Id del animal",
+        "Cliente / Propietario",
+        "Sexo",
+        "Destino media canal",
+        "Horas en corrales",
+    ]
+    for col, h in enumerate(headers2, 1):
+        cell = ws2.cell(3, col, h)
+        cell.fill = head_fill
+        cell.font = head_font
+        cell.alignment = center
+        cell.border = thin
+    for i, a in enumerate(animales, 4):
+        vals = [
+            a.get("n"),
+            a.get("codigo_animal") or "",
+            a.get("cliente") or "",
+            a.get("sexo") or "—",
+            a.get("destino_media") or "CAVA",
+            a.get("horas_en_corrales") or "—",
+        ]
+        emerg = bool(a.get("es_emergencia"))
+        for col, val in enumerate(vals, 1):
+            cell = ws2.cell(i, col, val)
+            cell.font = body_font
+            cell.border = thin
+            cell.alignment = center if col in (1, 4) else left
+            if emerg:
+                cell.fill = emerg_fill
+            if emerg and col == 3 and a.get("etiqueta_emergencia"):
+                cell.value = f"{vals[2]}\n{a.get('etiqueta_emergencia')}"
+    widths2 = [5, 14, 36, 10, 18, 18]
+    for idx, w in enumerate(widths2, 1):
+        ws2.column_dimensions[chr(64 + idx)].width = w
+    ws2.freeze_panes = "A4"
+    ws2.print_title_rows = "1:3"
+    _beneficio_excel_page_setup(ws2, papel)
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
 class BeneficioPlanImprimirIn(BaseModel):
     papel: str = "media_carta"
     usuario: Optional[str] = None
@@ -4421,12 +4580,12 @@ class BeneficioPlanImprimirIn(BaseModel):
 
 @app.post("/api/beneficio/planes/{id_plan}/impresion")
 def post_beneficio_plan_impresion(id_plan: int, payload: BeneficioPlanImprimirIn):
-    """Registra la impresión (huella) para detectar cambios posteriores."""
+    """Registra la descarga/impresión (huella) para detectar cambios posteriores."""
     data = _beneficio_plan_impresion_data(int(id_plan))
     if not data.get("cerrado"):
         raise HTTPException(
             status_code=400,
-            detail="Solo se registra impresión de planes cerrados",
+            detail="Solo se registra descarga de planes cerrados",
         )
     papel = (payload.papel or "media_carta").strip().lower()
     if papel not in ("carta", "media_carta"):
@@ -4448,6 +4607,42 @@ def post_beneficio_plan_impresion(id_plan: int, payload: BeneficioPlanImprimirIn
         "printed_at": saved.get("printed_at"),
         "alerta_reimpresion": data.get("alerta_reimpresion"),
     }
+
+
+@app.get("/api/beneficio/planes/{id_plan}/excel")
+def get_beneficio_plan_excel(
+    id_plan: int,
+    papel: Optional[str] = "media_carta",
+    usuario: Optional[str] = None,
+    registrar: Optional[str] = "1",
+):
+    """
+    Descarga Excel con las 2 hojas del plan (beneficio + corrales).
+    Abrir en Excel e imprimir con la impresora por defecto del PC.
+    """
+    data = _beneficio_plan_impresion_data(int(id_plan))
+    papel_n = (papel or "media_carta").strip().lower()
+    if papel_n not in ("carta", "media_carta"):
+        papel_n = "media_carta"
+    buf = construir_excel_beneficio_plan(data, papel_n)
+    if str(registrar or "1").strip().lower() in ("1", "true", "yes", "si", "sí") and data.get("cerrado"):
+        try:
+            db_gestor.set_setting("beneficio_plan_papel", papel_n)
+            apps_script_local.saveBeneficioPlanImpresion(
+                id_plan=int(id_plan),
+                fecha_plan=data.get("fecha_plan"),
+                fingerprint=data.get("fingerprint") or "",
+                papel=papel_n,
+                usuario=usuario or "",
+            )
+        except Exception as e:
+            print(f"[WARN] registro descarga plan {id_plan}: {e}")
+    fname = f"Plan_faena_{id_plan}_{data.get('fecha_plan') or 'sin_fecha'}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+    )
 
 
 @app.get("/api/beneficio/opl/propietarios")
