@@ -3964,6 +3964,7 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
     corral_table = env_corral_table if _beneficio_ident_ok(env_corral_table) else None
     corral_prod_col = env_corral_prod if _beneficio_ident_ok(env_corral_prod) else None
     corral_fecha_col = env_corral_fecha if _beneficio_ident_ok(env_corral_fecha) else None
+    corral_hora_col = None
     if not corral_table:
         for tname, cols in by_table.items():
             if "corral" not in tname.lower() and "ingreso" not in tname.lower():
@@ -3973,11 +3974,21 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
                 cols,
                 ["fecha_ingreso", "fecha_llegada", "fecha_registro", "fecha_entrada", "fecha_pesaje", "created_at"],
             )
+            hora_c = _beneficio_pick_col(cols, ["hora_registro", "hora_ingreso", "hora_llegada", "hora_pesaje"])
             if prod_c and fecha_c and _beneficio_ident_ok(tname):
                 corral_table = tname
                 corral_prod_col = prod_c
                 corral_fecha_col = fecha_c
+                corral_hora_col = hora_c
                 break
+    elif corral_table and corral_table in by_table:
+        corral_hora_col = _beneficio_pick_col(
+            by_table[corral_table],
+            ["hora_registro", "hora_ingreso", "hora_llegada", "hora_pesaje"],
+        )
+
+    # Hora en producto (fecha_registro + hora_registro)
+    col_hora_prod = _beneficio_pick_col(prod_cols, ["hora_registro", "hora_ingreso", "hora_llegada", "hora_pesaje"])
 
     # Si beneficio quedó marcado pfp_via, lo dejamos solo en fuentes y no como col de prod
     col_benef_prod = None if (col_benef or "").startswith("pfp_via:") else col_benef
@@ -3989,9 +4000,11 @@ def _beneficio_plan_schema() -> Dict[str, Any]:
         "col_beneficio": col_benef_prod,
         "col_beneficio_pfp": col_benef_pfp,
         "col_llegada": col_llegada,
+        "col_hora_prod": col_hora_prod,
         "corral_table": corral_table,
         "corral_prod_col": corral_prod_col,
         "corral_fecha_col": corral_fecha_col,
+        "corral_hora_col": corral_hora_col,
         "descanso_horas": float(os.getenv("BENEFICIO_DESCANSO_HORAS", "0") or 0),
         "producto_cols_sample": sorted(prod_cols),
     }
@@ -4088,7 +4101,17 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         )"""
     else:
         benef_sql = "NULL"
-    llegada_sql = f"prod.{schema['col_llegada']}" if schema.get("col_llegada") else "NULL"
+
+    # Llegada / ingreso: preferir timestamp (fecha+hora) de corral_producto; si no, producto.
+    if schema.get("col_llegada") and schema.get("col_hora_prod"):
+        llegada_sql = (
+            f"(prod.{schema['col_llegada']}::timestamp + "
+            f"COALESCE(prod.{schema['col_hora_prod']}::time, time '00:00'))"
+        )
+    elif schema.get("col_llegada"):
+        llegada_sql = f"prod.{schema['col_llegada']}"
+    else:
+        llegada_sql = "NULL"
 
     corral_join = ""
     corral_select = "NULL::timestamp AS fecha_corral"
@@ -4096,12 +4119,21 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         t = schema["corral_table"]
         pc = schema["corral_prod_col"]
         fc = schema["corral_fecha_col"]
+        hc = schema.get("corral_hora_col")
+        if hc and _beneficio_ident_ok(hc):
+            ts_expr = (
+                f"(c.{fc}::timestamp + COALESCE(c.{hc}::time, time '00:00'))"
+            )
+            order_extra = f", c.{hc} ASC NULLS LAST"
+        else:
+            ts_expr = f"c.{fc}::timestamp"
+            order_extra = ""
         corral_join = f"""
         LEFT JOIN LATERAL (
-            SELECT c.{fc} AS fecha_corral
+            SELECT {ts_expr} AS fecha_corral
             FROM trazabilidad_proceso.{t} c
             WHERE c.{pc}::text = a.id_producto::text
-            ORDER BY c.{fc} ASC NULLS LAST
+            ORDER BY c.{fc} ASC NULLS LAST{order_extra}
             LIMIT 1
         ) cor ON TRUE
         """
@@ -4213,32 +4245,39 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
         n = num_desde + i
         llegada = r.get("fecha_corral") or r.get("fecha_llegada_raw")
         benef_raw = r.get("fecha_beneficio_raw")
-        if benef_raw is None and llegada is not None and descanso_h > 0:
-            try:
-                if isinstance(llegada, datetime):
-                    benef_raw = llegada + timedelta(hours=descanso_h)
-                else:
-                    benef_raw = None
-            except Exception:
-                benef_raw = None
-        if benef_raw is None:
-            benef_raw = llegada
-        fecha_b, hora_b = _fmt_dt_beneficio(benef_raw)
         secs = None
+        llegada_dt = None
         if llegada is not None:
             try:
                 if isinstance(llegada, datetime):
-                    secs = (datetime.now() - llegada).total_seconds()
+                    llegada_dt = llegada
+                elif isinstance(llegada, date):
+                    llegada_dt = datetime.combine(llegada, datetime.min.time())
                 elif isinstance(llegada, str):
-                    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                    for fmt in (
+                        "%Y-%m-%d %H:%M:%S.%f",
+                        "%Y-%m-%d %H:%M:%S",
+                        "%Y-%m-%dT%H:%M:%S.%f",
+                        "%Y-%m-%dT%H:%M:%S",
+                        "%Y-%m-%d",
+                    ):
                         try:
-                            dt = datetime.strptime(llegada[:26], fmt)
-                            secs = (datetime.now() - dt).total_seconds()
+                            llegada_dt = datetime.strptime(llegada[:26], fmt)
                             break
                         except ValueError:
                             continue
+                if llegada_dt is not None:
+                    secs = (datetime.now() - llegada_dt).total_seconds()
             except Exception:
                 secs = None
+        if benef_raw is None and llegada_dt is not None and descanso_h > 0:
+            benef_raw = llegada_dt + timedelta(hours=descanso_h)
+        elif benef_raw is None:
+            benef_raw = llegada_dt or llegada
+        elif isinstance(benef_raw, date) and not isinstance(benef_raw, datetime) and llegada_dt is not None:
+            # Solo venía la fecha: completar con la hora de ingreso a corral
+            benef_raw = datetime.combine(benef_raw, llegada_dt.time())
+        fecha_b, hora_b = _fmt_dt_beneficio(benef_raw)
         sexo = (r.get("sexo") or "").strip()
         if sexo.upper() in ("M", "MACHO", "1"):
             sexo = "Macho"
@@ -4304,9 +4343,11 @@ def _beneficio_plan_impresion_data(id_plan: int) -> Dict[str, Any]:
             "fecha_llegada": schema.get("col_llegada"),
             "corral": (
                 f"{schema.get('corral_table')}.{schema.get('corral_fecha_col')}"
+                + (f"+{schema.get('corral_hora_col')}" if schema.get("corral_hora_col") else "")
                 if schema.get("corral_table")
                 else None
             ),
+            "hora_producto": schema.get("col_hora_prod"),
             "descanso_horas": schema.get("descanso_horas"),
             "producto_cols": (schema.get("producto_cols_sample") or [])[:80],
         },
