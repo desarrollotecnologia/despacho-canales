@@ -5303,15 +5303,26 @@ def post_etiquetas_opl_imprimir(payload: EtiquetasOplImprimirIn):
             "total": len(g["piezas"]), "puestos": ", ".join(g["puestos"]),
         }), g["piezas"]) for g in grupos]
     layouts, codigos, slots = [], [], []
+    vistos_codigo: set = set()
+    duplicados_omitidos = 0
     for sep, piezas_sec in secciones:
         if payload.separadores:
             layouts.append(sep)
             slots.append(None)  # separadora: ocupa tira, no se marca
         for r in piezas_sec:
             d = datos_etiqueta_desde_pieza(r, fecha_filtro)
+            cb = str(d.get("codigo_barras") or "").strip().upper()
+            if cb and cb in vistos_codigo:
+                # Misma etiqueta completa (mismo código) no debe salir 2–3 veces
+                duplicados_omitidos += 1
+                continue
+            if cb:
+                vistos_codigo.add(cb)
             layouts.append(d["layout"])
             codigos.append(d["codigo_barras"])
             slots.append(d["codigo_barras"])
+    if duplicados_omitidos:
+        print(f"[WARN] etiquetas OPL {fecha_filtro}: se omitieron {duplicados_omitidos} código(s) duplicado(s) en el lote")
     zpl = etiquetas.zpl_lote(layouts)
     pasadas = etiquetas.meta_pasadas(slots, fecha_filtro)
     resumen = {
@@ -5319,6 +5330,7 @@ def post_etiquetas_opl_imprimir(payload: EtiquetasOplImprimirIn):
         "fecha": fecha_filtro,
         "orden": "ubicacion" if (payload.orden or "").lower() == "ubicacion" else "cliente",
         "impresas": len(codigos),
+        "duplicadosOmitidos": duplicados_omitidos,
         "separadores": len(secciones) if payload.separadores else 0,
         "clientes": len(grupos),
         "rieles": len({ubicacion_pieza(r) for g in grupos for r in g["piezas"]}),

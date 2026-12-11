@@ -3352,6 +3352,7 @@ async function zbEnviar(zpl) {
 // ── Trabajo de impresión con progreso / pausa / restantes ──
 const PRINT_JOB = {
   activo: false,
+  preparando: false, // true mientras pide el ZPL (antes de enviar) — evita 2–3 lotes iguales
   pausado: false,
   cancelar: false,
   partes: [],
@@ -3521,6 +3522,11 @@ async function zbEnviarConProgreso(zpl, pasadas, postFn) {
 /** Imprime por el servidor o, en modo local, pide el ZPL al servidor y lo manda a la Zebra del equipo. */
 async function imprimirEtiquetas(endpoint, body, opts) {
   const conProgreso = !opts || opts.progreso !== false;
+  // Bloqueo inmediato: si confirman 2–3 veces seguido, no armar/enviar el mismo lote varias veces
+  if (PRINT_JOB.activo || PRINT_JOB.preparando) {
+    throw new Error('Ya hay una impresión en curso. Espera a que termine o usa Pausar / Continuar.');
+  }
+  PRINT_JOB.preparando = true;
   const post = async (url, data) => {
     const r = await fetch(API(url), {
       method: 'POST',
@@ -3530,27 +3536,32 @@ async function imprimirEtiquetas(endpoint, body, opts) {
     if (!r.ok) throw new Error(await apiError(r));
     return r.json();
   };
-  if (!ZB.device) await zbDetectar();
-  if (ZB.modo === 'servidor') return post(endpoint, body);
-  if (!ZB.device) throw new Error('No hay una Zebra conectada en este equipo (revisa Zebra Browser Print y pulsa «Buscar»)');
-  const j = await post(endpoint, { ...body, solo_zpl: true });
-  if (conProgreso && (j.pasadas || []).length) {
-    const prog = await zbEnviarConProgreso(j.zpl, j.pasadas, post);
-    return {
-      ...j,
-      destino: ZB.device.name,
-      impresas: prog.enviadas,
-      faltan: prog.faltan,
-      cancelado: prog.cancelado,
-      progreso: prog,
-    };
+  try {
+    if (!ZB.device) await zbDetectar();
+    if (ZB.modo === 'servidor') return await post(endpoint, body);
+    if (!ZB.device) throw new Error('No hay una Zebra conectada en este equipo (revisa Zebra Browser Print y pulsa «Buscar»)');
+    const j = await post(endpoint, { ...body, solo_zpl: true });
+    if (conProgreso && (j.pasadas || []).length) {
+      PRINT_JOB.preparando = false; // zbEnviarConProgreso pone activo=true
+      const prog = await zbEnviarConProgreso(j.zpl, j.pasadas, post);
+      return {
+        ...j,
+        destino: ZB.device.name,
+        impresas: prog.enviadas,
+        faltan: prog.faltan,
+        cancelado: prog.cancelado,
+        progreso: prog,
+      };
+    }
+    await zbEnviar(j.zpl);
+    if ((j.marcas || []).length) {
+      try { await post('/etiquetas/marcar', { marcas: j.marcas }); }
+      catch (e) { alertWarn('Se imprimió, pero no se pudo registrar como impresas: ' + e.message); }
+    }
+    return { ...j, destino: ZB.device.name };
+  } finally {
+    PRINT_JOB.preparando = false;
   }
-  await zbEnviar(j.zpl);
-  if ((j.marcas || []).length) {
-    try { await post('/etiquetas/marcar', { marcas: j.marcas }); }
-    catch (e) { alertWarn('Se imprimió, pero no se pudo registrar como impresas: ' + e.message); }
-  }
-  return { ...j, destino: ZB.device.name };
 }
 
 async function cargarRolloEtiquetas() {
@@ -4011,6 +4022,10 @@ async function imprimirEtiquetasOpl() {
   const conteo = _etlConteo();
   const { etiquetas, separadoras } = conteo;
   if (!etiquetas) return;
+  if (PRINT_JOB.activo || PRINT_JOB.preparando) {
+    alertWarn('Ya hay una impresión en curso. Usa Pausar / Continuar en el modal, o espera a que termine.');
+    return;
+  }
   if (ZB.modo === 'local' && !ZB.device) await zbDetectar();
   const ordenTxt = etlPorUbicacion() ? ' en orden de cava y riel' : '';
   const ubiFiltro = etlUbicacionesFiltro();
@@ -4041,7 +4056,8 @@ async function imprimirEtiquetasOpl() {
     solo_adicionales: soloAdi,
   };
   if (ubiFiltro !== null) body.ubicaciones = ubiFiltro;
-  // El progreso va en el modal (Pausar / Continuar / restantes); no tapar con spinner.
+  const btn = $('etlBtnImprimir');
+  if (btn) btn.disabled = true;
   try {
     const j = await imprimirEtiquetas('/etiquetas/opl/imprimir', body, { progreso: true });
     if (window.ColbeefUsage) ColbeefUsage.track('etiquetas_opl', 'etiquetas', `${j.impresas} etiquetas ${opls.join(', ')}`);
@@ -4059,6 +4075,11 @@ async function imprimirEtiquetasOpl() {
     await cargarEtiquetasOpl(false);
   } catch (e) {
     alertErr('Imprimir por OPL: ' + e.message);
+  } finally {
+    if (btn && !PRINT_JOB.activo) {
+      const c = _etlConteo();
+      btn.disabled = !(c && c.etiquetas);
+    }
   }
 }
 

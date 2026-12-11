@@ -270,7 +270,9 @@ def zpl_lote(layouts: list) -> str:
         for col, layout in enumerate(layouts[i:i + n]):
             pos = (n - 1 - col) if rev else col
             lineas += _campos(layout, _inicio_tira(cfg, pos), cfg)
-        lineas += ["^PQ1,0,1,Y", "^XZ"]
+        # Solo 1 copia del formato. No usar r>0 en ^PQ: en varias ZT replica
+        # la etiqueta completa (mismo código 2–3 veces).
+        lineas += ["^PQ1", "^XZ"]
         formatos.append("\n".join(lineas))
     return "\n".join(formatos)
 
@@ -304,7 +306,7 @@ def zpl_calibracion() -> str:
             if y in (300, 1000, 1700):
                 continue
             lineas.append(f"^FO{x},{y}^A0R,22,20^FDL{y}^FS")
-    lineas += ["^PQ1,0,1,Y", "^XZ"]
+    lineas += ["^PQ1", "^XZ"]
     return "\n".join(lineas)
 
 
